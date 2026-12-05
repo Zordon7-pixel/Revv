@@ -1,5 +1,5 @@
 const test=require('node:test');const assert=require('node:assert/strict');
-const {randomUUID}=require('crypto');const {Pool}=require('pg');const express=require('express');const jwt=require('jsonwebtoken');
+const {randomUUID}=require('crypto');const {Pool}=require('pg');const express=require('express');
 const {ensureDelivery,savePart,applyCarrier}=require('../src/services/partsDelivery');
 const url=process.env.PARTS_TEST_DATABASE_URL;
 for(const idType of ['TEXT','UUID']) test(`parts delivery lifecycle and boundaries (${idType})`,{skip:!url},async t=>{
@@ -8,7 +8,7 @@ for(const idType of ['TEXT','UUID']) test(`parts delivery lifecycle and boundari
   const db=new Pool({connectionString:url,ssl:false,options:`-c search_path=${schema}`});let server;
   t.after(async()=>{if(server)await new Promise(r=>server.close(r));await db.end();await root.query(`DROP SCHEMA ${schema} CASCADE`);await root.end();});
   await db.query(`CREATE TABLE shops(id ${idType} PRIMARY KEY,name TEXT,phone TEXT,address TEXT,city TEXT,state TEXT,zip TEXT,tracking_api_key TEXT,sms_notifications_enabled BOOLEAN,email_notifications_enabled BOOLEAN);
-    CREATE TABLE users(id ${idType},revoke_all_before TIMESTAMPTZ);
+    CREATE TABLE users(id ${idType} PRIMARY KEY,shop_id ${idType},role TEXT,customer_id ${idType},revoke_all_before TIMESTAMPTZ);
     CREATE TABLE revoked_tokens(id TEXT,token_jti TEXT);
     CREATE TABLE customers(id ${idType},shop_id ${idType},name TEXT,phone TEXT,email TEXT,sms_consent BOOLEAN,sms_consent_at TIMESTAMPTZ,sms_consent_method TEXT,sms_consent_by TEXT,email_consent BOOLEAN,preferred_contact_method TEXT);
     CREATE TABLE vehicles(id ${idType},shop_id ${idType},year TEXT,make TEXT,model TEXT,color TEXT,plate TEXT,vin TEXT);
@@ -30,9 +30,15 @@ for(const idType of ['TEXT','UUID']) test(`parts delivery lifecycle and boundari
   for(const module of ['../src/middleware/auth','../src/routes/parts','../src/routes/tracking','../src/routes/portal'])delete require.cache[require.resolve(module)];
   // No customer messages or provider requests are needed for these lifecycle tests.
   for(const [name,exports] of [['notifications',{createNotification:async()=>{throw Error('unexpected notification')}}],['customerBilling',{createPaymentCheckoutLinkForRo:async()=>{},ensureTrackingToken:async()=>{}}],['mediaStorage',{discardUploadedMedia:async()=>{},persistUploadedFile:async()=>{}}]]) {const path=require.resolve('../src/services/'+name);require.cache[path]={id:path,filename:path,loaded:true,exports};}
-  process.env.JWT_SECRET='delivery-test-only';const app=express();app.use(express.json());app.use('/parts',require('../src/routes/parts'));app.use('/tracking',require('../src/routes/tracking'));app.use('/portal',require('../src/routes/portal'));
+  process.env.JWT_SECRET='delivery-test-only';const app=express();app.use(express.json());app.use('/parts',require('../src/routes/parts'));app.use('/tracking',require('../src/routes/tracking'));app.use('/api/portal',require('../src/routes/portal'));
   server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));const base=`http://127.0.0.1:${server.address().port}`;
-  const token=(role='admin',shop=a)=>jwt.sign({id:user,shop_id:shop,role,customer_id:customer},process.env.JWT_SECRET);
+  const authenticate=require('../src/middleware/auth'), sessions=new Map();
+  for(const [role,shop] of [['admin',a],['customer',a],['admin',b]]) {
+    const account={id:role==='admin'&&shop===a?user:randomUUID(),shop_id:shop,role,customer_id:role==='customer'?customer:null};
+    await db.query('INSERT INTO users(id,shop_id,role,customer_id) VALUES($1,$2,$3,$4)',[account.id,shop,role,account.customer_id]);
+    sessions.set(`${shop}:${role}`,await authenticate.issueSessionToken(account));
+  }
+  const token=(role='admin',shop=a)=>{assert.ok(sessions.has(`${shop}:${role}`));return sessions.get(`${shop}:${role}`);};
   const api=async(path,{method='GET',body,auth=token()}={})=>{const r=await fetch(base+path,{method,headers:{'Content-Type':'application/json',...(auth?{Authorization:`Bearer ${auth}`}:{})},body:body?JSON.stringify(body):undefined});return {status:r.status,data:await r.json()}};
   let part;
   await t.test('staff creation records supplier and history; customer cannot mutate',async()=>{
@@ -59,9 +65,9 @@ for(const idType of ['TEXT','UUID']) test(`parts delivery lifecycle and boundari
   });
   await t.test('customer portal exposes safe parts and tenant-scoped tokens',async()=>{
     await db.query("INSERT INTO portal_tokens(id,token,ro_id,shop_id) VALUES('ok','safe-token',$1,$2),('wrong','wrong-shop',$1,$3)",[ro,a,b]);
-    const result=await api('/portal/track/safe-token',{auth:null});assert.equal(result.status,200);assert.equal(result.data.parts_summary.waiting,true);assert.ok(!JSON.stringify(result.data.parts).includes('PRIVATE'));assert.equal(result.data.parts.find(p=>p.part_name==='Lamp').received_quantity,2);
-    assert.equal((await api('/portal/track/wrong-shop',{auth:null})).status,404);
-    const mine=await api('/portal/my-ros',{auth:token('customer')});assert.equal(mine.status,200);assert.ok(!JSON.stringify(mine.data).includes('PRIVATE'));
+    const result=await api('/api/portal/track/safe-token',{auth:null});assert.equal(result.status,200);assert.equal(result.data.parts_summary.waiting,true);assert.ok(!JSON.stringify(result.data.parts).includes('PRIVATE'));assert.equal(result.data.parts.find(p=>p.part_name==='Lamp').received_quantity,2);
+    assert.equal((await api('/api/portal/track/wrong-shop',{auth:null})).status,404);
+    const mine=await api('/api/portal/my-ros',{auth:token('customer')});assert.equal(mine.status,200);assert.ok(!JSON.stringify(mine.data).includes('PRIVATE'));
   });
   await t.test('explicit notification saves safely with consent suppression; duplicate event claims are atomic',async()=>{
     const {notifyPartUpdate}=require('../src/services/partsNotifications');

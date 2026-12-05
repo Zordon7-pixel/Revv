@@ -5,7 +5,6 @@ const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const { Pool } = require('pg');
 const express = require('express');
-const jwt = require('jsonwebtoken');
 const { ensurePanelEstimator } = require('../src/db/panelEstimator');
 const { createPanelEstimatorDraft, hashInputs } = require('../src/services/panelEstimatorDraft');
 const { createPanelEstimatorStore } = require('../src/services/panelEstimatorStore');
@@ -91,7 +90,7 @@ for (const type of ['TEXT', 'UUID']) test(`real PostgreSQL revisions ${type}: se
     await admin.query(`CREATE SCHEMA "${schema}"`); owned = true;
     pool = new Pool({ connectionString, options: `-c search_path=${schema}`, max: 10, connectionTimeoutMillis: 3000 });
     await pool.query(`CREATE TABLE shops(id ${type} PRIMARY KEY, tax_rate NUMERIC(8,4));
-      CREATE TABLE users(id ${type} PRIMARY KEY, revoke_all_before TIMESTAMPTZ);
+      CREATE TABLE users(id ${type} PRIMARY KEY, shop_id ${type}, role TEXT, revoke_all_before TIMESTAMPTZ);
       CREATE TABLE revoked_tokens(id TEXT PRIMARY KEY, token_jti TEXT);
       CREATE TABLE repair_orders(id ${type} PRIMARY KEY, shop_id ${type} NOT NULL REFERENCES shops(id),
         parts_cost NUMERIC DEFAULT 0, labor_cost NUMERIC DEFAULT 0, sublet_cost NUMERIC DEFAULT 0,
@@ -115,7 +114,7 @@ for (const type of ['TEXT', 'UUID']) test(`real PostgreSQL revisions ${type}: se
     const id = () => type === 'TEXT' ? `text-${randomUUID()}` : randomUUID();
     const shopId = id(), foreignShop = id(), actorId = id();
     await pool.query('INSERT INTO shops VALUES ($1,0.1),($2,0.1)', [shopId, foreignShop]);
-    await pool.query('INSERT INTO users(id) VALUES ($1)', [actorId]);
+    await pool.query("INSERT INTO users(id,shop_id,role) VALUES ($1,$2,'owner')", [actorId,shopId]);
     const newScope = async (shop = shopId) => {
       const roId = id();
       await pool.query('INSERT INTO repair_orders(id,shop_id) VALUES ($1,$2)', [roId, shop]);
@@ -461,8 +460,20 @@ for (const type of ['TEXT', 'UUID']) test(`real PostgreSQL revisions ${type}: se
     app.use('/api/estimate-items', require('../src/routes/estimateLineItems'));
     server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
     const origin = `http://127.0.0.1:${server.address().port}`;
+    const authenticate = require('../src/middleware/auth');
+    const accounts = new Map([[`${shopId}:owner`, Promise.resolve({ id: actorId, shop_id: shopId, role: 'owner' })]]);
+    const sessionToken = async (role, tenant) => {
+      const key = `${tenant}:${role}`;
+      if (!accounts.has(key)) accounts.set(key, (async () => {
+        const account = { id: randomUUID(), shop_id: tenant, role };
+        await pool.query('INSERT INTO users(id,shop_id,role) VALUES ($1,$2,$3)', [account.id,tenant,role]);
+        return account;
+      })());
+      const account = await accounts.get(key);
+      return authenticate.issueSessionToken(account);
+    };
     const request = async (path, method = 'GET', body, role = 'owner', tenant = shopId) => {
-      const token = jwt.sign({ id: actorId, shop_id: tenant, role, jti: randomUUID() }, process.env.JWT_SECRET);
+      const token = await sessionToken(role, tenant);
       const response = await fetch(`${origin}/api/estimate-items/${path}`, { method,
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
       return { status: response.status, body: await response.json(), cache: response.headers.get('cache-control') };

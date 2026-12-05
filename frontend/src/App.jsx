@@ -62,10 +62,27 @@ import { installKeyboardFocusGuard } from './lib/keyboardFocus'
 
 function PrivateRoute({ children }) {
   const location = useLocation()
-  if (!getToken()) return <Navigate to="/login" />
-  try {
-    if (getTokenPayload()?.role === 'superadmin' && location.pathname !== '/owner-kpis') return <Navigate to="/superadmin" />
-  } catch {}
+  const token = getToken()
+  const payload = getTokenPayload()
+  const now = Math.floor(Date.now() / 1000)
+  // Device clocks can lag issuance; the server remains authoritative for iat/nbf and authentication.
+  const isId = (value) => typeof value === 'string' && value.length > 0 && value.trim() === value
+  if (!token || token.split('.').length !== 3 || token.split('.').some(part => !part)
+    || !payload || typeof payload !== 'object' || Array.isArray(payload)
+    || !['id', 'jti', 'role', 'shop_id', 'iat', 'exp'].every(key => Object.hasOwn(payload, key))
+    || !isId(payload.id) || !isId(payload.jti)
+    || !['owner', 'admin', 'assistant', 'staff', 'employee', 'technician', 'superadmin'].includes(payload.role)
+    || !(isId(payload.shop_id) || (payload.role === 'superadmin' && payload.shop_id === null))
+    || !(payload.customer_id == null || isId(payload.customer_id))
+    || !(payload.support_impersonation === undefined
+      ? payload.impersonated_by === undefined
+      : payload.support_impersonation === true && isId(payload.impersonated_by) && payload.role !== 'superadmin')
+    || (payload.nbf !== undefined && !Number.isSafeInteger(payload.nbf))
+    || !Number.isSafeInteger(payload.iat) || payload.iat <= 0
+    || !Number.isSafeInteger(payload.exp) || payload.exp <= now || payload.exp <= payload.iat) {
+    return <Navigate to="/login" replace />
+  }
+  if (payload.role === 'superadmin' && location.pathname !== '/owner-kpis') return <Navigate to="/superadmin" />
   return children
 }
 

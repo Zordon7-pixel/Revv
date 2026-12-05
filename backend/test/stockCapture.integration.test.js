@@ -3,7 +3,6 @@ const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { Pool } = require('pg');
 const express = require('express');
-const jwt = require('jsonwebtoken');
 const { ensureStock, saveStock, findStock } = require('../src/services/stockCapture');
 const url = process.env.PARTS_TEST_DATABASE_URL;
 
@@ -15,7 +14,7 @@ test('photo and stock sequence with real disposable PostgreSQL', { skip: !url },
   const db = new Pool({ connectionString: url, ssl: false, options: `-c search_path=${schema}` });
   let server;
   t.after(async () => { if(server) await new Promise(resolve => server.close(resolve)); await db.end(); await root.query(`DROP SCHEMA ${schema} CASCADE`); await root.end(); });
-  await db.query('CREATE TABLE shops(id UUID PRIMARY KEY); CREATE TABLE users(id UUID PRIMARY KEY,revoke_all_before TIMESTAMPTZ); CREATE TABLE revoked_tokens(id UUID,token_jti TEXT)');
+  await db.query('CREATE TABLE shops(id UUID PRIMARY KEY); CREATE TABLE users(id UUID PRIMARY KEY,shop_id UUID,role TEXT,revoke_all_before TIMESTAMPTZ); CREATE TABLE revoked_tokens(id UUID,token_jti TEXT)');
   const shopA=randomUUID(),shopB=randomUUID(),user=randomUUID();
   await db.query('INSERT INTO shops VALUES ($1),($2)',[shopA,shopB]);
   await ensureStock(db); await ensureStock(db);
@@ -28,7 +27,14 @@ test('photo and stock sequence with real disposable PostgreSQL', { skip: !url },
   app.use('/api/inventory',require('../src/routes/inventory'));
   server=app.listen(0,'127.0.0.1');await new Promise(resolve=>server.once('listening',resolve));
   const base=`http://127.0.0.1:${server.address().port}/api`;
-  const token=(role='admin',shop=shopA)=>jwt.sign({id:user,shop_id:shop,role},process.env.JWT_SECRET);
+  const authenticate=require('../src/middleware/auth'), sessions=new Map();
+  // Legacy schema intentionally has no optional customer_id column.
+  for(const shop of [shopA,shopB]) for(const role of ['admin','customer']) {
+    const account={id:role==='admin'&&shop===shopA?user:randomUUID(),shop_id:shop,role};
+    await db.query('INSERT INTO users(id,shop_id,role) VALUES($1,$2,$3)',[account.id,shop,role]);
+    sessions.set(`${shop}:${role}`,await authenticate.issueSessionToken(account));
+  }
+  const token=(role='admin',shop=shopA)=>{assert.ok(sessions.has(`${shop}:${role}`));return sessions.get(`${shop}:${role}`);};
   async function api(path,{method='GET',body,auth=token()}={}) { const headers=auth?{Authorization:`Bearer ${auth}`} : {};if(body && !(body instanceof FormData))headers['Content-Type']='application/json'; const r=await fetch(base+path,{method,headers,body:body?body instanceof FormData?body:JSON.stringify(body):undefined});return {status:r.status,data:await r.json()}; }
   const item={part_number:'AB-123',name:'Headlamp',brand:'Example',qty_on_hand:2,location:'B3',cost_cents:2500};
   let stock;

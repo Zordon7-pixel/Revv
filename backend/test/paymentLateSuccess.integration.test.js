@@ -26,7 +26,7 @@ function load(file, mocks) {
   const local = createRequire(filename);
   vm.runInThisContext(`(function(require,module,exports,process){${fs.readFileSync(filename, 'utf8')}\n})`, { filename })(name => {
     if (Object.hasOwn(mocks, name)) return mocks[name];
-    if (['express', 'uuid', 'node:crypto', 'jsonwebtoken'].includes(name)) return local(name);
+    if (['express', 'uuid', 'crypto', 'node:crypto', 'jsonwebtoken'].includes(name)) return local(name);
     throw Error(`Unmocked dependency ${name}`);
   }, module, module.exports, { env });
   return module.exports;
@@ -35,7 +35,7 @@ function load(file, mocks) {
 async function fixture(t, type) {
   assert.equal(process.env.PANEL_ESTIMATOR_TEST_DATABASE_URL, TEST_DATABASE, 'Dedicated loopback DB only');
   const admin = new Pool(config), schema = `late_success_${randomUUID().replaceAll('-', '')}`;
-  let pool, server, created = false, providerCalls = 0, externalCalls = 0, service;
+  let pool, server, created = false, providerCalls = 0, externalCalls = 0, service, auth;
   const objects = new Map(), queries = [];
   const shop = type === 'TEXT' ? 'shop-local' : randomUUID();
   const other = type === 'TEXT' ? 'shop-foreign' : randomUUID();
@@ -106,7 +106,7 @@ async function fixture(t, type) {
     const money = load('services/roMoney.js', { '../db': db });
     service = load('services/paymentReservations.js', { '../db': db, './roMoney': money,
       './stripe': stripe, './notifications': sharedNotifications });
-    const auth = load('middleware/auth.js', { '../db': db });
+    auth = load('middleware/auth.js', { '../db': db });
     const payments = load('routes/payments.js', { '../db': db, '../middleware/auth': auth, '../middleware/roles': roles,
       '../services/stripe': stripe, '../services/paymentReservations': service, '../services/roMoney': money,
       '../services/notifications': { createNotification: forbidden }, '../services/mailer': { sendMail: forbidden },
@@ -121,7 +121,11 @@ async function fixture(t, type) {
   }
   await mount();
   const request = async (url, { method = 'GET', body, user = users[0], signature } = {}) => {
-    const headers = { 'content-type': 'application/json', authorization: `Bearer ${jwt.sign(user, env.JWT_SECRET, { expiresIn: '1h' })}` };
+    // Unknown is deliberately unissuable; all legitimate accounts use the real issuer.
+    const token = url === '/api/payments/webhook' ? null : user.role === 'unknown'
+      ? jwt.sign({ ...user, jti: randomUUID() }, env.JWT_SECRET, { expiresIn: '1h' })
+      : await auth.issueSessionToken(user);
+    const headers = { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
     if (signature !== undefined) headers['stripe-signature'] = signature;
     const response = await fetch(`http://127.0.0.1:${server.address().port}${url}`, { method, headers, body });
     return { status: response.status, body: await response.json() };
@@ -223,7 +227,9 @@ for (const type of ['TEXT', 'UUID']) {
     // higher-rank superadmin/assistant, customers or another shop's owners/admins.
     for (const user of f.users) {
       const response = await f.request('/api/notifications', { user });
-      if (['customer', 'unknown'].includes(user.role)) { assert.equal(response.status, 403); continue; }
+      if (['customer', 'unknown'].includes(user.role)) {
+        assert.equal(response.status, user.role === 'unknown' ? 401 : 403); continue;
+      }
       assert.equal(response.status, 200);
       const allowed = user.shop_id === f.shop && ['owner', 'admin'].includes(user.role);
       assert.equal(response.body.notifications.length, allowed ? 1 : 0, JSON.stringify(user));
