@@ -55,7 +55,8 @@ async function fixture(t, type = 'TEXT') {
     sms_notifications_enabled BOOLEAN DEFAULT TRUE, email_notifications_enabled BOOLEAN DEFAULT TRUE,
     parts_margin_pct REAL DEFAULT 0.25, materials_margin_pct REAL DEFAULT 0.45,
     sublet_margin_pct REAL DEFAULT 0.05, blended_labor_cost_per_hr REAL, tax_rate REAL DEFAULT 0.07);
-    CREATE TABLE users (id TEXT PRIMARY KEY, revoke_all_before TIMESTAMPTZ);
+    CREATE TABLE users (id TEXT PRIMARY KEY, shop_id ${type} REFERENCES shops(id), role TEXT DEFAULT 'staff',
+      customer_id TEXT, revoke_all_before TEXT);
     CREATE TABLE revoked_tokens (id TEXT, token_jti TEXT)`);
   await pool.query('INSERT INTO shops(id) VALUES ($1),($2)', [shop, other]);
   await Promise.all([up(pool), up(pool)]);
@@ -79,7 +80,7 @@ async function fixture(t, type = 'TEXT') {
   };
   const freshService = () => load('services/estimateAiPolicy.js', { '../db': db });
   let service = freshService();
-  const auth = load('middleware/auth.js', { '../db': db });
+  const auth = load('middleware/auth.js', { '../db': db, crypto: require('node:crypto') });
   const settings = load('routes/settings.js', { '../db': db, '../middleware/auth': auth,
     '../middleware/roles': roles, '../services/publicShop': { newPublicIntakeSlug: () => assert.fail('Not in E1') },
     '../services/paymentReservations': { withLockedShopDeletion: () => assert.fail('Not in E1'), PaymentError: Error } });
@@ -114,8 +115,15 @@ async function fixture(t, type = 'TEXT') {
     res.json(await service.admitEstimateAi(req.user.shop_id));
   });
   server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  async function actorToken(id, role, tenant) {
+    // Request setup creates current accounts, never mutates an existing actor's role/shop.
+    await pool.query('INSERT INTO users(id, role, shop_id) VALUES ($1,$2,$3) ON CONFLICT (id) DO NOTHING', [id, role, tenant]);
+    const { rows: [actor] } = await pool.query('SELECT id, role, shop_id FROM users WHERE id=$1', [id]);
+    assert.deepEqual(actor, { id, role, shop_id: tenant });
+    return auth.issueSessionToken(actor);
+  }
   async function request(url = '/api/settings', { role = 'owner', tenant = shop, body, token, id = randomUUID() } = {}) {
-    const bearer = token === undefined ? jwt.sign({ id, role, shop_id: tenant }, secret, { expiresIn: '1h' }) : token;
+    const bearer = token === undefined ? await actorToken(id, role, tenant) : token;
     const response = await fetch(`http://127.0.0.1:${server.address().port}${url}`, {
       method: url === '/admission' ? 'POST' : body === undefined ? 'GET' : 'PATCH',
       headers: { 'content-type': 'application/json', ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) },
@@ -131,7 +139,7 @@ async function fixture(t, type = 'TEXT') {
       form.append('estimate_ai_enabled', 'true'); form.append('shop_id', other);
       form.append('limit', '999'); form.append('now', String(epoch + 600000));
     }
-    const token = jwt.sign({ id, role: 'technician', shop_id: tenant }, secret, { expiresIn: '1h' });
+    const token = await actorToken(id, 'technician', tenant);
     const response = await fetch(`http://127.0.0.1:${server.address().port}/api/insurance-ocr/parse`, {
       method: 'POST', headers: { authorization: `Bearer ${token}` }, body: form,
     });
@@ -148,23 +156,42 @@ async function fixture(t, type = 'TEXT') {
   };
 }
 
+test('settings role gate retains unknown/whitespace role 403 without a fabricated session', () => {
+  for (const role of ['unknown', ' owner']) {
+    let status;
+    roles.requireTechnician({ user: { role } }, {
+      status(code) { status = code; return this; }, json() {},
+    }, () => assert.fail('Unknown role admitted'));
+    assert.equal(status, 403);
+  }
+});
+
 for (const type of ['TEXT', 'UUID']) {
   test(`real PG ${type}: additive default, mounted settings exact roles, privacy, validation and tenant isolation`, async t => {
     const f = await fixture(t, type);
     assert.equal((await f.request()).body.estimate_ai_enabled, false);
-    for (const role of ['owner', 'admin', 'assistant', 'superadmin', 'technician', 'employee', 'staff', 'customer', 'unknown', 'OWNER', 'Admin', ' owner']) {
+    for (const role of ['owner', 'admin', 'assistant', 'superadmin', 'technician', 'employee', 'staff', 'customer', 'OWNER', 'Admin']) {
       const read = await f.request('/api/settings', { role });
-      const canRead = !['customer', 'unknown', ' owner'].includes(role);
+      const canRead = role !== 'customer';
       assert.equal(read.status, canRead ? 200 : 403, role);
       if (canRead) {
         assert.equal(typeof read.body.estimate_ai_enabled, 'boolean');
-        assert.equal(Object.hasOwn(read.body, 'parts_margin_pct'), ['owner', 'admin'].includes(role), role);
+        assert.equal(Object.hasOwn(read.body, 'parts_margin_pct'), ['owner', 'admin'].includes(role.toLowerCase()), role);
         assert.doesNotMatch(JSON.stringify(read.body), /api_key|secret|budget|window_started_at|admission_count/);
       }
       const write = await f.request('/api/settings', { role, body: { estimate_ai_enabled: true, role: 'owner', shop_id: f.other } });
-      assert.equal(write.status, ['owner', 'admin'].includes(role) ? 200 : 403, role);
+      assert.equal(write.status, ['owner', 'admin'].includes(role.toLowerCase()) ? 200 : 403, role);
       if (write.status === 200) assert.equal(write.body.estimate_ai_enabled, true);
     }
+    // Invalid roles have no current issuer. Keep their exact role-gate 403 proof above,
+    // and separately prove malformed signed sessions cannot reach a mounted handler.
+    const beforeInvalidRoles = (await f.sql('SELECT * FROM shops ORDER BY id')).rows;
+    for (const role of ['unknown', ' owner']) {
+      const token = jwt.sign({ id: randomUUID(), role, shop_id: f.shop, jti: randomUUID() }, secret, { expiresIn: '7d' });
+      assert.equal((await f.request('/api/settings', { token })).status, 401);
+      assert.equal((await f.request('/api/settings', { token, body: { estimate_ai_enabled: true } })).status, 401);
+    }
+    assert.deepEqual((await f.sql('SELECT * FROM shops ORDER BY id')).rows, beforeInvalidRoles);
     assert.equal((await f.request('/api/settings', { tenant: f.other })).body.estimate_ai_enabled, false);
     assert.equal((await f.request('/api/settings', { body: { estimate_ai_enabled: false } })).body.estimate_ai_enabled, false);
     for (const value of [null, 'true', 'false', '', 1, 0, {}, []]) {
@@ -301,7 +328,8 @@ test('real PG: missing/invalid policy, missing schema, invalid budget, DB failur
   const f = await fixture(t); f.time(epoch);
   assert.deepEqual(await f.admit('missing'), { status: 'unavailable' });
   await f.enable();
-  for (const pattern of [/SELECT id::text/, /clock_timestamp/, /SELECT window_started_at/, /INSERT INTO/, /COMMIT/]) {
+  // Fail the admission transaction clock, not the independent auth session projection.
+  for (const pattern of [/SELECT id::text/, /^SELECT clock_timestamp\(\) AS now$/, /SELECT window_started_at/, /INSERT INTO/, /COMMIT/]) {
     f.fail(sql => pattern.test(sql));
     assert.deepEqual(await f.admit(f.shop), { status: 'unavailable' });
     assert.equal((await f.parse()).body.parsed.ai_fallback_reason, 'ai_estimate_unavailable');

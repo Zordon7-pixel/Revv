@@ -135,7 +135,7 @@ test('L1 real PostgreSQL and mounted production lifecycle/payment handlers', { t
     fresh('../src/services/roMoney'); fresh('../src/services/paymentReservations');
     fresh('../src/services/customerBilling'); fresh('../src/services/notifications'); fresh('../src/services/ownerActivity');
     process.env.JWT_SECRET = 'synthetic-panel-lifecycle-only';
-    fresh('../src/middleware/auth');
+    const authenticate = fresh('../src/middleware/auth');
     const app = express(); app.use(express.json());
     app.use('/api/ros', fresh('../src/routes/ros'));
     app.use('/api/payments', fresh('../src/routes/payments'));
@@ -143,10 +143,22 @@ test('L1 real PostgreSQL and mounted production lifecycle/payment handlers', { t
     const shopId = randomUUID(), otherShop = randomUUID(), actorId = randomUUID();
     await raw.query('INSERT INTO shops(id) VALUES ($1),($2)', [shopId, otherShop]);
     await raw.query("INSERT INTO users(id,shop_id,role) VALUES ($1,$2,'owner')", [actorId, shopId]);
+    const accounts = new Map([[`${shopId}:owner`, Promise.resolve({ id: actorId, shop_id: shopId, role: 'owner' })]]);
+    const sessionToken = async (role, tenant) => {
+      const key = `${tenant}:${role}`;
+      if (!accounts.has(key)) accounts.set(key, (async () => {
+        const account = { id: randomUUID(), shop_id: tenant, role };
+        await raw.query('INSERT INTO users(id,shop_id,role) VALUES ($1,$2,$3)', [account.id,tenant,role]);
+        return account;
+      })());
+      const account = await accounts.get(key);
+      // Unknown roles have no legitimate issuer; use complete signed negative claims.
+      if (!authenticate.normalizeRole(role)) return jwt.sign({ ...account, jti: randomUUID() }, process.env.JWT_SECRET, { expiresIn: '5m' });
+      return authenticate.issueSessionToken(account);
+    };
     const request = async (path, method = 'GET', body, shop = shopId, role = 'owner') => {
       const headers = { 'Content-Type': 'application/json', 'stripe-signature': 'synthetic-signature' };
-      if (role) headers.Authorization = `Bearer ${jwt.sign({ id: actorId, shop_id: shop, role, jti: randomUUID() },
-        process.env.JWT_SECRET, { expiresIn: '5m' })}`;
+      if (role) headers.Authorization = `Bearer ${await sessionToken(role, shop)}`;
       const result = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
         method, headers, body: body === undefined ? undefined : JSON.stringify(body),
       });
@@ -276,9 +288,9 @@ test('L1 real PostgreSQL and mounted production lifecycle/payment handlers', { t
             [fact === 'paid' || fact === 'partial' ? fact : 'unpaid',fact === 'received' ? 1 : 0,fact === 'legacy' ? 1 : 0,item.roId,item.shopId]);
           const prior = await snapshot(item);
           const allowed = fact === 'unpaid' && role !== 'tech';
-          assert.equal((await request(roPath(item),'DELETE',undefined,otherShop,role)).status, role === 'tech' ? 403 : 404);
+          assert.equal((await request(roPath(item),'DELETE',undefined,otherShop,role)).status, role === 'tech' ? 401 : 404);
           assert.deepEqual(await snapshot(item), prior);
-          assert.equal((await request(roPath(item),'DELETE',undefined,shopId,role)).status, role === 'tech' ? 403 : allowed ? 200 : 409, `${role}/${fact}`);
+          assert.equal((await request(roPath(item),'DELETE',undefined,shopId,role)).status, role === 'tech' ? 401 : allowed ? 200 : 409, `${role}/${fact}`);
           if (!allowed) assert.deepEqual(await snapshot(item), prior);
           else { assert.equal(await ro(item), undefined); for (const table of dependentTables) assert.equal((await raw.query(`SELECT 1 FROM ${table} WHERE ro_id=$1`, [item.roId])).rowCount,0); }
         }

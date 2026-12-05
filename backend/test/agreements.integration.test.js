@@ -23,11 +23,16 @@ test('agreement lifecycle against disposable PostgreSQL', { skip: !connectionStr
   await database.query(`
     CREATE TABLE shops(id TEXT PRIMARY KEY,name TEXT);
     CREATE TABLE customers(id TEXT PRIMARY KEY,shop_id TEXT,name TEXT,email TEXT);
-    CREATE TABLE users(id TEXT PRIMARY KEY,revoke_all_before TIMESTAMPTZ);
+    CREATE TABLE users(id TEXT PRIMARY KEY,shop_id TEXT REFERENCES shops(id),role TEXT DEFAULT 'staff',
+      customer_id TEXT REFERENCES customers(id),revoke_all_before TEXT);
     CREATE TABLE revoked_tokens(id TEXT,token_jti TEXT);
     CREATE TABLE repair_orders(id TEXT PRIMARY KEY,shop_id TEXT,customer_id TEXT,ro_number TEXT);
     INSERT INTO shops VALUES ('shop-a','Example Collision'),('shop-b','Other Shop');
     INSERT INTO customers VALUES ('customer-a','shop-a','José Rivera','jose@example.test');
+    INSERT INTO users(id,shop_id,role,customer_id) VALUES
+      ('admin-a','shop-a','admin',NULL),('admin-b','shop-b','admin',NULL),
+      ('staff-a','shop-a','employee',NULL),('tech-a','shop-a','technician',NULL),
+      ('customer-user-a','shop-a','customer','customer-a');
   `);
   await database.query(schemaSql); await database.query(schemaSql); // idempotent schema
   process.env.JWT_SECRET = 'agreements-disposable-test-only';
@@ -39,11 +44,11 @@ test('agreement lifecycle against disposable PostgreSQL', { skip: !connectionStr
   const app = express(); app.set('trust proxy', 1); app.use(express.json({ limit: '1mb' })); app.use('/api/agreements', createAgreementsRouter(database));
   server = app.listen(0, '127.0.0.1'); await new Promise((resolve) => server.once('listening', resolve));
   const base = `http://127.0.0.1:${server.address().port}/api/agreements`;
-  const admin = jwt.sign({ id: 'admin-a', shop_id: 'shop-a', role: 'admin' }, process.env.JWT_SECRET);
-  const other = jwt.sign({ id: 'admin-b', shop_id: 'shop-b', role: 'admin' }, process.env.JWT_SECRET);
-  const staff = jwt.sign({ id: 'staff-a', shop_id: 'shop-a', role: 'employee' }, process.env.JWT_SECRET);
-  const technician = jwt.sign({ id: 'tech-a', shop_id: 'shop-a', role: 'technician' }, process.env.JWT_SECRET);
-  const customer = jwt.sign({ id: 'customer-a', shop_id: 'shop-a', role: 'customer' }, process.env.JWT_SECRET);
+  const admin = jwt.sign({ id: 'admin-a', shop_id: 'shop-a', role: 'admin', jti: randomUUID() }, process.env.JWT_SECRET, { expiresIn: '7d' });
+  const other = jwt.sign({ id: 'admin-b', shop_id: 'shop-b', role: 'admin', jti: randomUUID() }, process.env.JWT_SECRET, { expiresIn: '7d' });
+  const staff = jwt.sign({ id: 'staff-a', shop_id: 'shop-a', role: 'employee', jti: randomUUID() }, process.env.JWT_SECRET, { expiresIn: '7d' });
+  const technician = jwt.sign({ id: 'tech-a', shop_id: 'shop-a', role: 'technician', jti: randomUUID() }, process.env.JWT_SECRET, { expiresIn: '7d' });
+  const customer = jwt.sign({ id: 'customer-user-a', shop_id: 'shop-a', role: 'customer', customer_id: 'customer-a', jti: randomUUID() }, process.env.JWT_SECRET, { expiresIn: '7d' });
   let clientNumber = 1;
   const isolateClient = () => { clientNumber++; };
   async function api(path, { method = 'GET', body, token = admin } = {}) {
@@ -248,7 +253,8 @@ test('agreement lifecycle against disposable PostgreSQL', { skip: !connectionStr
       await database.query('INSERT INTO customers(id,shop_id,name,email) VALUES ($1,$2,$3,$4)', ['miles-customer',MILES_SHOP_ID,'José Rivera','qa@example.test']);
       await database.query('INSERT INTO vehicles VALUES ($1,$2,2024,$3,$4,$5)', ['miles-vehicle',MILES_SHOP_ID,'Toyota','Camry','1HGBH41JXMN109186']);
       await database.query('INSERT INTO repair_orders(id,shop_id,customer_id,ro_number,vehicle_id) VALUES ($1,$2,$3,$4,$5)', ['miles-ro',MILES_SHOP_ID,'miles-customer','QA-RO','miles-vehicle']);
-      const miles = jwt.sign({ id:'miles-owner',shop_id:MILES_SHOP_ID,role:'owner' }, process.env.JWT_SECRET);
+      await database.query('INSERT INTO users(id,shop_id,role) VALUES ($1,$2,$3)', ['miles-owner', MILES_SHOP_ID, 'owner']);
+      const miles = jwt.sign({ id:'miles-owner',shop_id:MILES_SHOP_ID,role:'owner', jti: randomUUID() }, process.env.JWT_SECRET, { expiresIn: '7d' });
       const uploaded = await upload({ token:miles });
       const staged = { intake:{pdf:original.toString('base64'),sha256:hash(original)},completion:{pdf:original.toString('base64'),sha256:hash(original)} };
       await database.query('UPDATE agreement_templates SET preparation_kind=$2,stage_documents=$3::jsonb WHERE id=$1', [uploaded.data.id,'miles_cash_v1',JSON.stringify(staged)]);

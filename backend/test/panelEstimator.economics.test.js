@@ -5,7 +5,6 @@ const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const { Pool } = require('pg');
 const express = require('express');
-const jwt = require('jsonwebtoken');
 const { ensurePanelEstimator } = require('../src/db/panelEstimator');
 const { createPanelEstimatorDraft } = require('../src/services/panelEstimatorDraft');
 const { createPanelEstimatorStore } = require('../src/services/panelEstimatorStore');
@@ -259,9 +258,14 @@ test('L2 real PostgreSQL frozen economics and mounted production RO/dashboard/re
     server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
     const shopId = randomUUID(), otherShop = randomUUID(), actorId = randomUUID();
     await pool.query('INSERT INTO shops(id) VALUES ($1),($2)', [shopId, otherShop]);
-    await pool.query("INSERT INTO users(id,shop_id,role) VALUES ($1,$2,'owner')", [actorId, shopId]);
+    const actors = new Map();
+    for (const tenant of [shopId, otherShop]) for (const role of ['owner', 'admin', 'assistant', 'superadmin', 'technician', 'employee', 'staff', 'customer']) {
+      const actor = { id: tenant === shopId && role === 'owner' ? actorId : randomUUID(), shop_id: tenant, role };
+      await pool.query('INSERT INTO users(id,shop_id,role) VALUES ($1,$2,$3)', [actor.id, tenant, role]);
+      actors.set(`${tenant}:${role}`, actor);
+    }
     const request = async (path, role = 'owner', shop = shopId, method = 'GET', body) => {
-      const token = jwt.sign({ id: actorId, shop_id: shop, role, jti: randomUUID() }, process.env.JWT_SECRET, { expiresIn: '5m' });
+      const token = await require('../src/middleware/auth').issueSessionToken(actors.get(`${shop}:${role}`));
       const response = await fetch(`http://127.0.0.1:${server.address().port}/api${path}`, {
         method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -272,8 +276,8 @@ test('L2 real PostgreSQL frozen economics and mounted production RO/dashboard/re
     };
     const ok = async (...args) => { const result = await request(...args); assert.equal(result.status, 200, JSON.stringify(result.body)); return result.body; };
     const newScope = async (shop = shopId) => {
-      const roId = randomUUID(); await pool.query('INSERT INTO repair_orders(id,shop_id,assigned_to) VALUES ($1,$2,$3)', [roId, shop, actorId]);
-      return { shopId: shop, roId, actorId, role: 'owner' };
+      const roId = randomUUID(); await pool.query('INSERT INTO repair_orders(id,shop_id,assigned_to) VALUES ($1,$2,$3)', [roId, shop, actors.get(`${shop}:technician`).id]);
+      return { shopId: shop, roId, actorId: actors.get(`${shop}:owner`).id, role: 'owner' };
     };
     const drafts = createPanelEstimatorDraft(pool), store = createPanelEstimatorStore(pool), revisions = createPanelEstimatorRevisions(pool);
     const commit = async (scope, cost) => {
@@ -312,7 +316,7 @@ test('L2 real PostgreSQL frozen economics and mounted production RO/dashboard/re
         await client.query('UPDATE repair_orders SET true_profit=777.77,carried_over=TRUE WHERE shop_id=$1 AND id=$2', [shopId, selected.roId]);
         await client.query('COMMIT');
       } catch (err) { await client.query('ROLLBACK'); throw err; } finally { client.release(); }
-      for (const role of ['owner', 'admin', 'assistant', 'superadmin', 'technician', 'customer']) {
+      for (const role of ['owner', 'admin', 'assistant', 'superadmin', 'technician', 'employee', 'staff']) {
         queries.length = 0;
         const detail = await ok(`/ros/${selected.roId}`, role);
         assert.equal(detail.true_profit, null); assert.equal(detail.profit, null); noPrivate(detail);
@@ -323,6 +327,16 @@ test('L2 real PostgreSQL frozen economics and mounted production RO/dashboard/re
         assert.equal(list.ros.find(row => row.id === selected.roId).true_profit, null); noEconomics(list);
         const invoice = await ok(`/ros/${selected.roId}/invoice`, role); noEconomics(invoice); assert.equal(invoice.true_profit, null);
       }
+      // Customer sessions belong to portal reads, never the staff RO API. The
+      // successful redaction matrix above retains every eligible staff role.
+      const beforeCustomer = (await pool.query('SELECT * FROM repair_orders ORDER BY id')).rows;
+      for (const path of [`/ros/${selected.roId}`, '/ros', `/ros/${selected.roId}/invoice`]) {
+        queries.length = 0;
+        const denied = await request(path, 'customer');
+        assert.equal(denied.status, 403); noEconomics(denied.body);
+        assert.ok(!queries.some(sql => sql.includes('c.snapshot')));
+      }
+      assert.deepEqual((await pool.query('SELECT * FROM repair_orders ORDER BY id')).rows, beforeCustomer);
       noEconomics(await ok('/ros/carryover-pending', 'assistant'));
       const changed = await ok(`/ros/${selected.roId}/revenue-period`, 'assistant', shopId, 'PUT', { revenue_period: 'current' });
       assert.equal(changed.ro.true_profit, null); noEconomics(changed);

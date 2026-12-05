@@ -7,7 +7,6 @@ const { Readable } = require('node:stream');
 const { readFileSync } = require('node:fs');
 const { Pool } = require('pg');
 const express = require('express');
-const jwt = require('jsonwebtoken');
 const { ensurePanelEstimator } = require('../src/db/panelEstimator');
 const { createPanelEstimatorDraft } = require('../src/services/panelEstimatorDraft');
 const { createPanelEstimatorStore } = require('../src/services/panelEstimatorStore');
@@ -258,9 +257,46 @@ for (const type of ['TEXT','UUID']) test(`A1 PostgreSQL ${type}: real JWT HTTP b
     app.use('/api/repair-orders',require('../src/routes/ros'));
     server = app.listen(0,'127.0.0.1'); await once(server,'listening');
     let ip = 1;
+    const accounts = new Map([[`${shopId}:owner`, Promise.resolve({ id: actorId, shop_id: shopId, role: 'owner' })]]);
+    const currentAccount = async (role, tenant) => {
+      const key = `${tenant}:${role}`;
+      if (!accounts.has(key)) accounts.set(key, (async () => {
+        const account = { id: randomUUID(), shop_id: tenant, role };
+        await raw.query('INSERT INTO users(id,shop_id,role) VALUES ($1,$2,$3)', [account.id,tenant,role]);
+        return account;
+      })());
+      return accounts.get(key);
+    };
+    const sessionToken = async (role, tenant) => authenticate.issueSessionToken(await currentAccount(role, tenant));
+    // Real account-bound JWT fixtures include an eligible admin now. Define the
+    // expected recipients from fixture identities, never the production SELECT
+    // or the resulting notifications. These legacy ROs have no assignee.
+    const localAdmin = await currentAccount('admin', shopId);
+    const ineligibleAccounts = await Promise.all([
+      ...['assistant','staff','employee','technician','customer','superadmin'].map(role => currentAccount(role, shopId)),
+      ...['owner','admin'].map(role => currentAccount(role, otherShop)),
+    ]);
+    const expectedLegacyRecipients = {
+      '/api/approval': { approve: [actorId,localAdmin.id], decline: [actorId,localAdmin.id] },
+      '/api/ros/approval': { approve: [actorId], decline: [] },
+    };
+    const assertLegacyNotifications = (rows, scope, family, decision) => {
+      const expected = expectedLegacyRecipients[family][decision];
+      // Compare the full list, not a Set: duplicate or missing deliveries fail,
+      // even if a wrong recipient happens to preserve the total row count.
+      assert.deepEqual(rows.map(row => row.user_id).sort(), [...expected].sort());
+      for (const userId of expected) assert.equal(rows.filter(row => row.user_id === userId).length,1);
+      for (const account of ineligibleAccounts) assert.equal(rows.some(row => row.user_id === account.id),false);
+      if (family === '/api/ros/approval') assert.equal(rows.some(row => row.user_id === localAdmin.id),false);
+      for (const row of rows) {
+        assert.equal(row.shop_id,scope.shopId);
+        assert.equal(row.ro_id,scope.roId);
+        assert.equal(row.type,family === '/api/approval' ? 'approval' : 'status_change');
+      }
+    };
     async function request(path,method = 'GET',body,role = 'owner',shop = shopId,fixedIP) {
       const headers = { 'Content-Type': 'application/json', 'X-Forwarded-For': fixedIP ?? `192.0.${Math.floor(ip/250)}.${ip++%250+1}` };
-      if (role) headers.Authorization = `Bearer ${jwt.sign({ id: actorId,shop_id: shop,role,jti: randomUUID() },process.env.JWT_SECRET,{ expiresIn: '5m' })}`;
+      if (role) headers.Authorization = `Bearer ${await sessionToken(role, shop)}`;
       const result = await fetch(`http://127.0.0.1:${server.address().port}${path}`, { method,headers,body: body === undefined ? undefined : JSON.stringify(body) });
       return { status: result.status,body: await result.json(),cache: result.headers.get('cache-control'),rate: result.headers.get('ratelimit-limit') };
     }
@@ -481,7 +517,7 @@ for (const type of ['TEXT','UUID']) test(`A1 PostgreSQL ${type}: real JWT HTTP b
           assert.equal(after.job_status_log.length,decision === 'approve' ? 1 : 0);
           assert.equal(after.ro_comms.length,decision === 'decline' ? 1 : 0);
           assert.ok(after.estimate_approval_links[0].responded_at);
-          assert.equal(after.notifications.length,family === families[0] || decision === 'approve' ? 1 : 0);
+          assertLegacyNotifications(after.notifications,scope,family,decision);
         }
       }
     });
@@ -509,8 +545,9 @@ for (const type of ['TEXT','UUID']) test(`A1 PostgreSQL ${type}: real JWT HTTP b
         assert.equal(after.repair_orders[0].status,decision === 'approve' ? 'approval' : 'estimate');
         assert.equal(after.ro_comms.length,decision === 'decline' ? 1 : 0);
         assert.equal(after.job_status_log.length,decision === 'approve' ? 1 : 0);
-        assert.equal(after.notifications.length,family === families[0] || decision === 'approve' ? 1 : 0);
+        assertLegacyNotifications(after.notifications,scope,family,decision);
         assert.equal((await request(`${family}/${token}/respond`,'POST',{ decision,reason: 'Revise' })).status,400);
+        assert.deepEqual(await sideEffects(scope),after,'Rejected legacy replay must not duplicate notifications or other effects');
       }
       assert.deepEqual(effects,[]);
     });

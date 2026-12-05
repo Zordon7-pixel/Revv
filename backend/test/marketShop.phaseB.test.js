@@ -5,6 +5,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const jwt = require('jsonwebtoken');
+
+// One synthetic DB clock sample also supplies the issuer-shaped claims.
+const sessionNowUs = String(BigInt(Date.now()) * 1000n);
+const sessionIat = Number(BigInt(sessionNowUs) / 1000000n);
+const sessionClaims = () => ({ jti: require('node:crypto').randomUUID(),
+  iat: sessionIat, exp: sessionIat + 604800, issued_at_us: sessionNowUs });
 const schema = require('../src/db/shopTwilioNumber');
 
 // Deny unexpected imports so neither dotenv, a real pool nor a provider loads.
@@ -19,11 +25,15 @@ function load(file, mocks) {
 }
 
 function harness({ failure, db: realDb } = {}) {
+  const users = ['owner', 'admin', 'assistant', 'technician', 'employee', 'staff', 'customer', 'superadmin', 'OWNER', 'Admin']
+    .map(role => ({ id: `synthetic-${role}`, role, shop_id: 'shop-a', customer_id: null, cutoff_us: null, now_us: sessionNowUs }));
   const calls = [];
   const db = realDb || {
     dbGet: async (sql, params) => {
       calls.push({ sql, params });
-      return /FROM users/.test(sql) ? null : { id: params[0], name: 'Synthetic shop' };
+      if (/FROM users/.test(sql)) return users.find(user => user.id === params[0]) || null;
+      if (/FROM revoked_tokens/.test(sql)) return null;
+      return { id: params[0], name: 'Synthetic shop' };
     },
     dbRun: async (sql, params) => {
       calls.push({ sql, params });
@@ -31,7 +41,7 @@ function harness({ failure, db: realDb } = {}) {
       return { rowCount: 1 };
     },
   };
-  const auth = load('middleware/auth.js', { jsonwebtoken: jwt, '../db': db });
+  const auth = load('middleware/auth.js', { jsonwebtoken: jwt, crypto: require('node:crypto'), '../db': db });
   const next = (_req, _res, next) => next();
   const multer = () => ({ single: () => next }); multer.diskStorage = () => ({});
   const router = load('routes/market.js', {
@@ -48,8 +58,8 @@ function harness({ failure, db: realDb } = {}) {
     const previous = process.env.JWT_SECRET;
     process.env.JWT_SECRET = 'synthetic-phase-b-secret';
     try {
-      const claims = { id: 'synthetic-user', shop_id: shop, ...(role === 'missing' ? {} : { role }) };
-      const req = { body, headers: token ? { authorization: `Bearer ${jwt.sign(claims, process.env.JWT_SECRET)}` } : {} };
+      const claims = { id: `synthetic-${role}`, shop_id: shop, ...sessionClaims(), ...(role === 'missing' ? {} : { role: auth.normalizeRole(role) ?? role }) };
+      const req = { body, headers: token ? { authorization: `Bearer ${jwt.sign(claims, process.env.JWT_SECRET, { algorithm: 'HS256' })}` } : {} };
       const res = { statusCode: 200, status(n) { this.statusCode = n; return this; }, json(body) { this.body = body; return this; } };
       const pending = []; let i = 0;
       const next = () => {
@@ -64,16 +74,21 @@ function harness({ failure, db: realDb } = {}) {
       if (previous === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = previous;
     }
   }
-  return { invoke, calls };
+  return { invoke, calls, denyRole(role) {
+    // Exercise the exact registered role gate without inventing an issuer for unknown roles.
+    const res = { status(n) { this.statusCode = n; return this; }, json(body) { this.body = body; return this; } };
+    route.stack[1].handle({ user: { role, shop_id: 'shop-a' } }, res, () => assert.fail('Unknown role admitted'));
+    return res;
+  } };
 }
 
-for (const role of ['owner', 'admin', 'assistant', 'technician', 'employee', 'staff', 'customer', 'superadmin', 'unknown', 'missing', null, 'OWNER']) {
+for (const role of ['owner', 'admin', 'assistant', 'technician', 'employee', 'staff', 'customer', 'superadmin', 'OWNER', 'Admin']) {
   test(`market PUT authenticated role ${role}: exact allowlist and body spoofing`, async () => {
     const h = harness();
     const res = await h.invoke({ name: 'Changed', twilio_phone_number: ' \t+15551234567\n',
       role: 'owner', shop_id: 'other-shop', id: 'other-shop', user: { role: 'admin', shop_id: 'other-shop' },
       plan: 'pro', sms_comp: true }, role);
-    const allowed = ['owner', 'admin'].includes(role);
+    const allowed = ['owner', 'admin'].includes(role.toLowerCase());
     assert.equal(res.statusCode, allowed ? 200 : 403);
     const writes = h.calls.filter(c => /UPDATE/.test(c.sql));
     assert.equal(writes.length, allowed ? 1 : 0);
@@ -83,8 +98,17 @@ for (const role of ['owner', 'admin', 'assistant', 'technician', 'employee', 'st
       assert.ok(h.calls.every(c => !c.params?.includes('other-shop')));
       assert.ok(h.calls.filter(c => c.smsShop).every(c => c.smsShop === 'shop-a'));
     } else {
-      assert.ok(h.calls.every(c => /FROM users/.test(c.sql)), 'denial must precede shop reads and config access');
+      assert.ok(h.calls.every(c => /FROM users|FROM revoked_tokens/.test(c.sql)), 'denial must precede shop reads and config access');
     }
+  });
+}
+
+for (const role of ['unknown', 'missing', null]) {
+  test(`market unknown/missing role ${role}: gate 403 and invalid session 401 without effects`, async () => {
+    const h = harness();
+    assert.equal(h.denyRole(role === 'missing' ? undefined : role).statusCode, 403);
+    assert.equal((await h.invoke({ name: 'Spoofed', role: 'owner' }, role)).statusCode, 401);
+    assert.deepEqual(h.calls, []);
   });
 }
 

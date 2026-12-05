@@ -197,7 +197,7 @@ test('HTTP database guard refuses remote, production and connection overrides', 
 });
 const database = process.env.PANEL_ESTIMATOR_TEST_DATABASE_URL;
 for (const type of ['TEXT', 'UUID']) {
-  test(`mounted HTTP actual JWT and isolated PostgreSQL ${type}`, { skip: !database && 'PANEL_ESTIMATOR_TEST_DATABASE_URL missing; HTTP persistence NOT verified' }, async t => {
+  test(`mounted HTTP actual JWT and isolated PostgreSQL ${type}`, async t => {
     const connectionString = localDatabase(database), schema = `panel_http_test_${randomUUID().replaceAll('-', '')}`;
     assert.match(schema, /^panel_http_test_[a-f0-9]{32}$/);
     const admin = new Pool({ connectionString, connectionTimeoutMillis: 3000 });
@@ -211,7 +211,8 @@ for (const type of ['TEXT', 'UUID']) {
       await admin.query(`CREATE SCHEMA "${schema}"`); owned = true;
       pool = new Pool({ connectionString, options: `-c search_path=${schema}`, max: 8, connectionTimeoutMillis: 3000 });
       await pool.query(`CREATE TABLE shops(id ${type} PRIMARY KEY, tax_rate NUMERIC(8,4));
-        CREATE TABLE users(id ${type} PRIMARY KEY, revoke_all_before TIMESTAMPTZ);
+        CREATE TABLE users(id ${type} PRIMARY KEY, shop_id ${type} REFERENCES shops(id), role TEXT NOT NULL,
+          customer_id ${type}, revoke_all_before TIMESTAMPTZ);
         CREATE TABLE revoked_tokens(id TEXT PRIMARY KEY, token_jti TEXT);
         CREATE TABLE repair_orders(id ${type} PRIMARY KEY, shop_id ${type} REFERENCES shops(id));
         CREATE TABLE ro_photos(id ${type} PRIMARY KEY, ro_id ${type} REFERENCES repair_orders(id));
@@ -219,7 +220,7 @@ for (const type of ['TEXT', 'UUID']) {
       const id = () => type === 'TEXT' ? `text-${randomUUID()}` : randomUUID();
       const shop = id(), foreignShop = id(), ro = id(), foreignRO = id(), siblingRO = id(), user = id();
       await pool.query('INSERT INTO shops VALUES ($1,0.1),($2,0.1)', [shop, foreignShop]);
-      await pool.query('INSERT INTO users(id) VALUES ($1)', [user]);
+      await pool.query("INSERT INTO users(id,shop_id,role) VALUES ($1,$2,'owner')", [user, shop]);
       await pool.query('INSERT INTO repair_orders VALUES ($1,$2),($3,$4),($5,$2)', [ro, shop, foreignRO, foreignShop, siblingRO]);
       await ensurePanelEstimator(pool);
       process.env.JWT_SECRET = 'isolated-panel-http-test-only';
@@ -234,10 +235,19 @@ for (const type of ['TEXT', 'UUID']) {
       app.use('/injected', require('../src/routes/panelEstimator').createPanelEstimatorRouter({ database: db }));
       server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
       const origin = `http://127.0.0.1:${server.address().port}`;
-      const token = (role, tenant = shop) => jwt.sign({ id: user, shop_id: tenant, role, jti: randomUUID() }, process.env.JWT_SECRET, { expiresIn: '1h' });
+      const actors = new Map([[`${shop}:owner`, { id: user, shop_id: shop, role: 'owner' }]]);
+      async function token(role, tenant = shop) {
+        const key = `${tenant}:${role}`;
+        if (!actors.has(key)) {
+          const actor = { id: id(), shop_id: tenant, role };
+          await pool.query('INSERT INTO users(id,shop_id,role) VALUES ($1,$2,$3)', [actor.id, tenant, role]);
+          actors.set(key, actor);
+        }
+        return require('../src/middleware/auth').issueSessionToken(actors.get(key));
+      }
       async function request(path, { role = 'owner', method = 'GET', body, tenant = shop, rawToken } = {}) {
         const headers = { 'Content-Type': 'application/json' };
-        if (role !== null) headers.Authorization = `Bearer ${rawToken ?? token(role, tenant)}`;
+        if (role !== null) headers.Authorization = `Bearer ${rawToken ?? await token(role, tenant)}`;
         const response = await fetch(`${origin}${path.startsWith('/injected') ? path : `/api/estimate-items${path}`}`, {
           method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
         const result = await response.json().catch(() => null);
@@ -247,8 +257,9 @@ for (const type of ['TEXT', 'UUID']) {
       let version = 0, presetRow;
       await t.test('401, revoked token, strict roles, nested tenant 404 and static mount', async () => {
         assert.equal((await request(base, { role: null })).status, 401);
-        const revoked = jwt.sign({ id: user, shop_id: shop, role: 'owner', jti: 'revoked' }, process.env.JWT_SECRET);
-        await pool.query("INSERT INTO revoked_tokens VALUES ('revocation','revoked')");
+        const revoked = await token('owner');
+        assert.equal((await request(base, { rawToken: revoked })).status, 200);
+        await pool.query("INSERT INTO revoked_tokens VALUES ('revocation',$1)", [jwt.verify(revoked, process.env.JWT_SECRET).jti]);
         assert.equal((await request(base, { rawToken: revoked })).status, 401);
         for (const role of ['technician', 'customer', 'employee', 'staff']) {
           assert.equal((await request(base, { role })).status, 403);

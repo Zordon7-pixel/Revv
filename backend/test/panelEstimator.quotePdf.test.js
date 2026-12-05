@@ -5,7 +5,6 @@ const { randomUUID, createHash } = require('node:crypto');
 const { once } = require('node:events');
 const { Pool } = require('pg');
 const express = require('express');
-const jwt = require('jsonwebtoken');
 const parsePdf = require('pdf-parse');
 const n = require('../src/services/panelEstimatorStore');
 const { createPanelEstimatorStore } = require('../src/services/panelEstimatorStore');
@@ -277,9 +276,20 @@ for (const type of ['TEXT','UUID']) test(`A2 PostgreSQL ${type}: real JWT HTTP P
     app.use('/api/repair-orders',require('../src/routes/ros'));
     server = app.listen(0,'127.0.0.1'); await once(server,'listening');
     let ip = 1;
+    const accounts = new Map([[`${shopId}:owner`, Promise.resolve({ id: actorId, shop_id: shopId, role: 'owner' })]]);
+    const sessionToken = async (role, tenant) => {
+      const key = `${tenant}:${role}`;
+      if (!accounts.has(key)) accounts.set(key, (async () => {
+        const account = { id: randomUUID(), shop_id: tenant, role };
+        await raw.query('INSERT INTO users(id,shop_id,role) VALUES ($1,$2,$3)', [account.id,tenant,role]);
+        return account;
+      })());
+      const account = await accounts.get(key);
+      return authenticate.issueSessionToken(account);
+    };
     async function request(path,method = 'GET',body,role = 'owner',shop = shopId,fixedIP) {
       const headers = { 'Content-Type': 'application/json', 'X-Forwarded-For': fixedIP ?? `192.0.${Math.floor(ip/250)}.${ip++%250+1}` };
-      if (role) headers.Authorization = `Bearer ${jwt.sign({ id: actorId,shop_id: shop,role,jti: randomUUID() },process.env.JWT_SECRET,{ expiresIn: '5m' })}`;
+      if (role) headers.Authorization = `Bearer ${await sessionToken(role, shop)}`;
       const result = await fetch(`http://127.0.0.1:${server.address().port}${path}`, { method,headers,body: body === undefined ? undefined : JSON.stringify(body) });
       const contentType = result.headers.get('content-type');
       return { status: result.status, body: contentType?.startsWith('application/pdf') ? Buffer.from(await result.arrayBuffer()) : await result.json(),

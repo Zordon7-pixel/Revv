@@ -6,6 +6,12 @@ const test = require('node:test');
 const express = require('express');
 const jwt = require('jsonwebtoken');
 
+// One synthetic DB clock sample also supplies the issuer-shaped claims.
+const sessionNowUs = String(BigInt(Date.now()) * 1000n);
+const sessionIat = Number(BigInt(sessionNowUs) / 1000000n);
+const sessionClaims = () => ({ jti: require('node:crypto').randomUUID(),
+  iat: sessionIat, exp: sessionIat + 604800, issued_at_us: sessionNowUs });
+
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-secret';
 
 function fixture(name) {
@@ -27,6 +33,7 @@ function clearRouteCache() {
       key.includes(`${path.sep}backend${path.sep}src${path.sep}routes${path.sep}estimateImport.js`)
       || key.includes(`${path.sep}backend${path.sep}src${path.sep}routes${path.sep}ros.js`)
       || key.includes(`${path.sep}backend${path.sep}src${path.sep}routes${path.sep}insuranceOcr.js`)
+      || key.includes(`${path.sep}backend${path.sep}src${path.sep}middleware${path.sep}auth.js`)
     ) {
       delete require.cache[key];
     }
@@ -34,6 +41,7 @@ function clearRouteCache() {
 }
 
 function createDbMock() {
+  const users = [{ id: 'user-1', role: 'technician', shop_id: 'shop-1', customer_id: null, cutoff_us: null, now_us: sessionNowUs }];
   const calls = [];
   let roId = null;
   let roNumber = null;
@@ -106,7 +114,7 @@ function createDbMock() {
     async dbGet(sql, params = []) {
       calls.push({ source: 'dbGet', sql: String(sql), params });
       if (/revoked_tokens/i.test(sql)) return null;
-      if (/revoke_all_before/i.test(sql)) return null;
+      if (/FROM users WHERE id = \$1/i.test(sql)) return users.find(user => user.id === params[0]) || null;
       if (/SELECT plan, trial_ends_at FROM shops/i.test(sql)) return { plan: 'paid', trial_ends_at: null };
       if (/SELECT id FROM shops WHERE id = \$1/i.test(sql)) return { id: params[0] };
       if (/MAX\(/i.test(sql) && /FROM repair_orders/i.test(sql)) return { n: 0 };
@@ -205,6 +213,13 @@ function inject(app, { method, url, headers = {}, body = Buffer.alloc(0) }) {
 async function withTestApp(dbMock, fn) {
   clearRouteCache();
   installMock(require.resolve('../src/db'), dbMock);
+  const forbiddenProvider = () => { throw Error('Unexpected provider effect in estimate import fixture'); };
+  installMock(require.resolve('../src/services/mailer'), { sendMail: forbiddenProvider });
+  installMock(require.resolve('../src/services/sms'), { sendSMS: forbiddenProvider, isConfiguredForShop: async () => false });
+  installMock(require.resolve('../src/services/quickbooks'), { syncInvoiceForRo: forbiddenProvider });
+  installMock(require.resolve('../src/services/openai'), { getOpenAI: forbiddenProvider });
+  installMock(require.resolve('../src/services/notifyOps'), { notifyOps: forbiddenProvider });
+  installMock(require.resolve('../src/utils/discord'), { sendDiscordEmbed: forbiddenProvider });
   installMock(require.resolve('../src/services/notifications'), {
     createNotification: async () => {},
   });
@@ -219,7 +234,7 @@ async function withTestApp(dbMock, fn) {
 }
 
 function authHeader(role = 'technician') {
-  const token = jwt.sign({ id: 'user-1', shop_id: 'shop-1', role }, process.env.JWT_SECRET);
+  const token = jwt.sign({ id: 'user-1', shop_id: 'shop-1', role, ...sessionClaims() }, process.env.JWT_SECRET, { algorithm: 'HS256' });
   return { authorization: `Bearer ${token}` };
 }
 
