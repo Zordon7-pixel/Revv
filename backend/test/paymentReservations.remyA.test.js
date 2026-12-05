@@ -467,7 +467,7 @@ test('real PostgreSQL mounted ready -> auto link -> cash, audit/tenant/concurren
       try {
         await admin.query(`CREATE SCHEMA ${schema}`);created=true;
         raw=new Pool({...config,options:`-c search_path=${schema}`,max:10});
-        await raw.query(`CREATE TABLE shops(id ${type} PRIMARY KEY,name TEXT DEFAULT 'Synthetic',phone TEXT,address TEXT,city TEXT,state TEXT,zip TEXT,tax_rate NUMERIC DEFAULT 0,email_notifications_enabled BOOLEAN DEFAULT TRUE);
+        await raw.query(`CREATE TABLE shops(id ${type} PRIMARY KEY,name TEXT DEFAULT 'Synthetic',is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE,phone TEXT,address TEXT,city TEXT,state TEXT,zip TEXT,tax_rate NUMERIC DEFAULT 0,email_notifications_enabled BOOLEAN DEFAULT TRUE);
           CREATE TABLE customers(id ${type} PRIMARY KEY,shop_id ${type},name TEXT,phone TEXT,email TEXT,email_consent BOOLEAN DEFAULT TRUE,preferred_contact_method TEXT);
           CREATE TABLE vehicles(id ${type} PRIMARY KEY,year INTEGER,make TEXT,model TEXT,color TEXT,plate TEXT,vin TEXT);
           CREATE TABLE users(id ${type} PRIMARY KEY,shop_id ${type},role TEXT,revoke_all_before TIMESTAMPTZ);
@@ -595,6 +595,16 @@ test('real PostgreSQL mounted ready -> auto link -> cash, audit/tenant/concurren
           assert.equal((await raw.query("SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='users' AND column_name='customer_id'",[schema])).rowCount,0);
         });
         for(const endpoint of endpoints) {
+          await t.test(`${endpoint.name}: persisted flagged shop denies without financial or provider effects`,async()=>{
+            const ro=await makeRo();
+            await raw.query('UPDATE shops SET is_internal_test_shop=TRUE WHERE id=$1',[shop]);
+            try {
+              const result=await deny(endpoint,ro,409);
+              assert.equal(result.body.reason,'INTERNAL_TEST_SHOP');
+            } finally {
+              await raw.query('UPDATE shops SET is_internal_test_shop=FALSE WHERE id=$1',[shop]);
+            }
+          });
           for(const role of ['owner','admin']) await t.test(`${endpoint.name}: actual issuer ${role} financial positive`,async()=>{
             const ro=await makeRo(),calls=p.calls.length;
             const result=await request('POST',endpoint.url(ro),endpoint.body(ro),role);

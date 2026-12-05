@@ -36,10 +36,13 @@ for (const idType of ['TEXT', 'UUID']) test(`real PG ${idType}: migration, resta
   const pool = new Pool({ ...config, options: `${config.options} -c search_path=${schema}` });
   t.after(async () => { await pool.end(); await admin.query(`DROP SCHEMA ${schema} CASCADE`); await admin.end(); });
   await pool.query(`CREATE TABLE shops(id ${idType} PRIMARY KEY,plan TEXT,sms_comp BOOLEAN,
+    is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE,
     twilio_account_sid TEXT,twilio_auth_token TEXT,twilio_phone_number TEXT,sms_consent BOOLEAN)`);
   await migration.up(pool); await migration.up(pool);
   const ids = [randomUUID(), randomUUID(), randomUUID()];
   await pool.query(`INSERT INTO shops(id,plan) VALUES($1,'pro'),($2,'agency'),($3,'free')`, ids);
+  const flagged = ids[2];
+  await pool.query('UPDATE shops SET is_internal_test_shop=TRUE,sms_comp=TRUE WHERE id=$1', [flagged]);
   const sid = (prefix, i) => prefix + String(i).repeat(32);
   const bindings = ids.map((shop_id, i) => ({ shop_id, account_sid: sid('AC', 1), service_sid: sid('MG', i + 1),
     campaign_sid: sid('QE', i + 1), event_campaign_sid: sid('CM', i + 1), event_callback_url: 'https://synthetic.invalid/api/sms/provisioning-events', brand_sid: sid('BN', i + 1), authorization_ref: 'synthetic-only', callback: 'https://synthetic.invalid/api/sms/webhook' }));
@@ -52,6 +55,13 @@ for (const idType of ['TEXT', 'UUID']) test(`real PG ${idType}: migration, resta
   const store = new PgStore(pool, env);
   await store.configure(); await store.discover(); await store.discover();
   assert.equal((await pool.query('SELECT count(*)::int n FROM sms_provision_jobs')).rows[0].n, 2);
+  assert.equal((await pool.query('SELECT * FROM sms_provision_jobs WHERE shop_id=$1', [flagged])).rowCount, 0);
+  const beforeDeniedClaims = (await pool.query('SELECT * FROM sms_provision_jobs ORDER BY shop_id')).rows;
+  for (const id of [flagged, randomUUID()]) {
+    await store.claim(id, () => assert.fail('Flagged/missing policy must never enter provider work'));
+  }
+  assert.deepEqual((await pool.query('SELECT * FROM sms_provision_jobs ORDER BY shop_id')).rows, beforeDeniedClaims);
+  await pool.query('UPDATE shops SET is_internal_test_shop=FALSE,sms_comp=NULL WHERE id=$1', [flagged]);
   await pool.query('UPDATE shops SET sms_comp=TRUE WHERE id=$1', [ids[2]]);
   await store.discover(); assert.equal((await store.due()).length, 3);
 
@@ -147,6 +157,7 @@ for (const idType of ['TEXT', 'UUID']) test(`real PG ${idType}: signed receipt t
   const oldUrl = process.env.APP_URL; process.env.APP_URL = env.APP_URL;
   t.after(() => { if (oldUrl === undefined) delete process.env.APP_URL; else process.env.APP_URL = oldUrl; });
   await pool.query(`CREATE TABLE shops(id ${idType} PRIMARY KEY,plan TEXT,sms_comp BOOLEAN,
+    is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE,
     twilio_account_sid TEXT,twilio_auth_token TEXT,twilio_phone_number TEXT,sms_consent BOOLEAN)`);
   await migration.up(pool); await migration.up(pool);
   const m = { ...mapping, shop_id: randomUUID() };

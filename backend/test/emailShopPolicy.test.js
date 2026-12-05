@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
+const jwt = require('jsonwebtoken');
 const root = path.resolve(__dirname, '../src');
 const shopId = 'synthetic-shop';
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -14,7 +15,7 @@ const noop = (_req, _res, next) => next?.();
 // providers only; neither application DB/config nor any installed SDK may load.
 function harness(flag = false) {
   const state = { flag, queries: [], writes: [], fetches: [], messages: [], transports: [],
-    sdkLoads: 0, logs: [], pending: [], tokens: 0, checkouts: 0 };
+    sdkLoads: 0, logs: [], pending: [], tokens: 0, checkouts: 0, users: new Map() };
   const env = { NODE_ENV: 'production', RESEND_API_KEY: 'synthetic-key',
     EMAIL_HOST: 'smtp.example.invalid', EMAIL_USER: 'synthetic-user', EMAIL_PASS: 'synthetic-password',
     EMAIL_PORT: '465', EMAIL_FROM: 'sender@example.invalid', JWT_SECRET: 'synthetic-signing-material',
@@ -39,6 +40,10 @@ function harness(flag = false) {
     async dbGet(sql, params) {
       state.queries.push({ sql, params });
       await state.onRead?.(sql);
+      if (sql.includes('AS now_us') && sql.includes('FROM users WHERE id = $1')) {
+        const user = state.users.get(params[0]);
+        return user ? { ...user, cutoff_us: null, now_us: String(BigInt(Date.now()) * 1000n) } : null;
+      }
       if (sql.includes('FROM users')) return state.noUser ? null : { id: 'owner', email: 'owner@example.invalid', shop_id: shopId, name: 'Owner' };
       if (sql.includes('FROM password_reset_tokens')) return { id: 'reset', user_id: 'owner' };
       if (sql.includes('FROM shop_notification_preferences')) return {
@@ -50,7 +55,14 @@ function harness(flag = false) {
       if (sql.includes('FROM customers')) return { email: ro.customer_email, name: 'Customer' };
       throw Error(`Unexpected dbGet: ${sql}`);
     },
-    async dbRun(sql, params) { state.writes.push({ sql, params }); return { rowCount: 1 }; },
+    async dbRun(sql, params) {
+      state.writes.push({ sql, params });
+      if (sql.startsWith('INSERT INTO users')) {
+        const [id, shop_id, name, email, password_hash, role] = params;
+        state.users.set(id, { id, shop_id, name, email, password_hash, role, customer_id: null });
+      }
+      return { rowCount: 1 };
+    },
   };
   const cache = {};
   function load(file, mocks = {}, suffix = '') {
@@ -70,6 +82,7 @@ function harness(flag = false) {
       if (Object.hasOwn(mocks, name)) return mocks[name];
       if (name === '../db') return db;
       if (name === 'crypto') return crypto;
+      if (name === 'jsonwebtoken') return jwt;
       if (name === 'uuid') return { v4: () => 'synthetic-id' };
       if (name === 'nodemailer') {
         state.sdkLoads++;
@@ -103,7 +116,8 @@ function harness(flag = false) {
     const routes = [], r = { use() {} };
     for (const method of ['get', 'post', 'patch', 'put', 'delete']) r[method] = (url, ...handlers) => routes.push({ method, url, handlers });
     const result = load(file, { express: { Router: () => r }, 'express-rate-limit': () => noop,
-      '../middleware/auth': noop, '../middleware/roles': { requireAdmin: noop, requireTechnician: noop, ROLE_RANK: {} },
+      '../middleware/auth': file === 'routes/auth.js' ? load('middleware/auth.js') : noop,
+      '../middleware/roles': { requireAdmin: noop, requireTechnician: noop, ROLE_RANK: {} },
       bcryptjs: { hashSync: () => 'synthetic-hash', compare: async () => true },
       jsonwebtoken: { sign: () => 'synthetic-jwt' },
       '../services/publicShop': { newPublicIntakeSlug: () => 'synthetic-slug' }, ...extra }, suffix);
@@ -439,9 +453,32 @@ test('registration notification uses newly persisted shop ID, never body tenancy
     shopId: 'forged', shop_id: 'forged', is_internal_test_shop: true,
   });
   assert.equal(result.statusCode, 201);
+  const claims = jwt.verify(result.body.token, h.env.JWT_SECRET, { algorithms: ['HS256'] });
+  const persisted = h.state.users.get(result.body.user.id);
+  assert.equal(claims.id, persisted.id);
+  assert.equal(claims.shop_id, persisted.shop_id);
+  assert.equal(claims.role, 'owner');
+  assert.match(claims.issued_at_us, /^[1-9][0-9]+$/);
+  assert.equal(claims.exp - claims.iat, 604800);
+  assert.ok(h.state.queries.some(q => q.sql.includes('AS now_us') && q.params[0] === persisted.id));
   assert.match(h.state.writes[0].sql, /is_internal_test_shop\) VALUES.*FALSE/);
   assert.equal(h.state.fetches.length, 1);
   assert.equal(h.state.queries.find(q => q.sql.includes('is_internal_test_shop')).params[0], 'synthetic-id');
+});
+test('registration issuer refuses a missing persisted account before notification', async () => {
+  const h = harness();
+  h.state.noUser = true;
+  h.state.onRead = async sql => {
+    if (sql.includes('AS now_us')) h.state.users.clear();
+  };
+  const result = await h.router('routes/auth.js').call('/shop-register', {
+    name: 'Owner', shop_name: 'Synthetic Shop', email: 'owner@example.invalid', password: 'synthetic-password',
+  });
+  assert.equal(result.statusCode, 500);
+  assert.equal(result.body.token, undefined);
+  assert.equal(h.state.writes.length, 2, 'issuer reads after the shop and user inserts');
+  assert.equal(h.state.queries.some(q => q.sql.includes('is_internal_test_shop')), false);
+  zero(h);
 });
 test('ops/Discord policy lookup failure has no global external fallback', async () => {
   const h = harness(); h.state.policyFailure = true;

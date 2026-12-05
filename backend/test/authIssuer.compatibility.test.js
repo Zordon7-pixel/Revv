@@ -48,6 +48,11 @@ function account(role, overrides = {}) {
   return row;
 }
 const db = {
+  async dbAll(sql, params = []) {
+    assert.equal(sql, 'SELECT id::text AS id, is_internal_test_shop FROM shops WHERE id::text = $1');
+    const row = shops.get(params[0]);
+    return row ? [{ id: row.id, is_internal_test_shop: row.is_internal_test_shop }] : [];
+  },
   async dbGet(sql, params = []) {
     if (/FROM users/.test(sql)) {
       if (missingCustomerColumn && !sql.includes('to_jsonb(') && /\bcustomer_id\b/.test(sql)) {
@@ -72,7 +77,7 @@ const db = {
     throw Error(`Unexpected synthetic dbGet: ${sql}`);
   },
   async dbRun(sql, params = []) {
-    if (/INSERT INTO shops/.test(sql)) shops.set(params[0], { id: params[0], name: params[1], public_intake_slug: params[2], onboarded: false });
+    if (/INSERT INTO shops/.test(sql)) shops.set(params[0], { id: params[0], name: params[1], public_intake_slug: params[2], onboarded: false, is_internal_test_shop: false });
     else if (/INSERT INTO users/.test(sql)) {
       const [id, shop_id, name, email, password_hash, role] = params;
       accounts.set(id, { id, shop_id, name, email, password_hash, role, customer_id: null, revoke_all_before: null });
@@ -144,7 +149,7 @@ async function support(target, actor) {
 }
 beforeEach(() => {
   accounts = new Map(); revoked = new Set(); customers = new Map();
-  shops = new Map([['synthetic-shop', { id: 'synthetic-shop', name: 'Synthetic shop' }]]);
+  shops = new Map([['synthetic-shop', { id: 'synthetic-shop', name: 'Synthetic shop', is_internal_test_shop: false }]]);
   effects = { mail: 0, discord: 0, audit: 0 }; missingCustomerColumn = false; dbNowUs = null; sessionReadHook = null;
 });
 for (const role of [...staffRoles, 'superadmin']) {
@@ -427,4 +432,15 @@ test('real support issuer normalizes known target case without changing financia
     assert.equal(jwt.decode(token).role, role.toLowerCase());
     assert.equal((await session(token)).status, 200);
   }
+});
+for (const policy of ['flagged', 'missing']) test(`shop-linked support issuer refuses ${policy} persisted policy`, async () => {
+  const actor = account('SUPERADMIN'), target = account('owner');
+  const token = await login(actor);
+  if (policy === 'flagged') shops.get(actor.shop_id).is_internal_test_shop = true;
+  else shops.delete(actor.shop_id);
+  const result = await request('POST', '/api/superadmin/impersonate', { user_id: target.id }, token);
+  assert.equal(result.status, policy === 'flagged' ? 409 : 503);
+  assert.equal(result.body.error, policy === 'flagged' ? 'INTERNAL_TEST_SHOP' : 'SHOP_POLICY_UNAVAILABLE');
+  assert.equal(result.body.token, undefined);
+  assert.deepEqual(effects, { mail: 0, discord: 0, audit: 0 });
 });

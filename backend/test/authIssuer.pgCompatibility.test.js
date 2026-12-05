@@ -8,6 +8,7 @@ const { randomUUID, createHash } = require('node:crypto');
 const { Readable, Writable } = require('node:stream');
 const Module = require('node:module');
 const path = require('node:path');
+const fs = require('node:fs');
 const pg = require('pg');
 const express = require('express');
 const bcrypt = require('bcryptjs');
@@ -17,6 +18,19 @@ const password = 'synthetic-pg-issuer-password';
 const secret = 'synthetic-pg-issuer-key-only';
 const endpoint = 'postgresql://revv_panel@127.0.0.1:55459/revv_public_intake_test';
 const schemaPattern = /^auth_issuer_p3_[a-f0-9]{32}$/;
+
+// The baseline schema at e360a85 has exactly one additive difference from this
+// integrated schema: the ordinary-shop policy column. Preserve the historical
+// error code/message and per-shape sets; do not allowlist a new SQL failure.
+const baselineSchemaSha = '792f6d662644b367632004200fb365d7ec13d1dc4e1df5c7d9591518dff1ce00';
+const integratedSchemaSha = 'c9ad8abcb4acfbf70a48a9f6fb9f576aab262a4a31861ee8f0efdbb04e9013fd';
+function verifySchemaFingerprintDelta() {
+  const sql = fs.readFileSync(path.resolve(__dirname, '../src/db/schema.pg.sql'), 'utf8');
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  assert.equal(hash(sql), integratedSchemaSha, 'unreviewed schema SQL change');
+  assert.equal(hash(sql.replace('  is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE,\n', '')),
+    baselineSchemaSha, 'only the exact additive policy column may differ from baseline');
+}
 
 
 // Exact startup-only observations shared by HOST-BASE-P3-realPG.log and HOST-P3B-realPG.log.
@@ -466,12 +480,14 @@ async function withSchema(t, cfg, admin, shape, run) {
       else assert.deepEqual(snapshots[0], []);
     });
     await t.test('startup returns twice with no NEW baseline warning/error signatures (not migration-clean)', () => {
+      verifySchemaFingerprintDelta();
       assert.ok(startup.every(s => s.initDb === 'returned' && s.runMigrations === 'returned'), JSON.stringify(startup));
       const baseline = baselineByShape[shape.name];
       assert.ok(baseline, 'unknown shape requires explicit diagnostic baseline');
       const allowedErrors = new Set(baseline.errors.map(i => JSON.stringify(baselineErrors[i])));
       const allowedWarnings = new Set(baseline.warnings.map(i => JSON.stringify(baselineWarnings[i])));
-      assert.deepEqual(errors.filter(e => !allowedErrors.has(JSON.stringify([e.code, e.message, e.sqlSha256]))), [], 'NEW startup SQL signature');
+      assert.deepEqual(errors.filter(e => !allowedErrors.has(JSON.stringify([e.code, e.message,
+        e.sqlSha256 === integratedSchemaSha ? baselineSchemaSha : e.sqlSha256]))), [], 'NEW startup SQL signature');
       assert.deepEqual(warnings.filter(w => !allowedWarnings.has(JSON.stringify([w.level, w.message]))), [], 'NEW startup warning signature');
       t.diagnostic(`BASELINE_DEBT_OBSERVED errors=${errors.length} warnings=${warnings.length}; NOT migration-clean`);
     });

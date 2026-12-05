@@ -265,7 +265,11 @@ test('protected auth: valid identity remains intact',async()=>{
 });
 test('protected auth: verification storage failure still rejects',async()=>{
   const h=harness('leads',{authStoreFail:true}),{res,admitted}=await h.protectedRequest(`Bearer ${token()}`);
-  assert.equal(res.statusCode,401);assert.equal(admitted,false);
+  assert.equal(res.statusCode,503);assert.equal(admitted,false);
+  assert.equal(res.body.error,'Session verification unavailable');
+  await flush();
+  assert.equal(h.sends.length,0);assert.equal(h.writes.length,0);assert.equal(h.saved.size,0);
+  assert.equal(h.queries.length,0);assert.equal(h.timers.size,0);
 });
 
 test('prospect helper preserves suppression result contracts for fixture, policy and identity gates',async()=>{

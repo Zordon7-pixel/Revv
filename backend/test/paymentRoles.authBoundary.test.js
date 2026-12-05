@@ -27,7 +27,7 @@ const secret = 'synthetic-role-boundary-jwt-only';
 process.env.JWT_SECRET = secret;
 const now = () => Math.floor(Date.now() / 1000);
 const roles = ['owner', 'admin', 'assistant', 'staff', 'employee', 'technician', 'customer', 'superadmin', 'unknown'];
-let accounts, revoked, linkedCustomer, calls, queries, dbFailure;
+let accounts, revoked, linkedCustomer, calls, queries, dbFailure, shopPolicies;
 const ro = { id: 'ro-a', shop_id: 'shop-a', customer_id: 'customer-a', vehicle_id: 'vehicle-a', ro_number: 'TEST-1', status: 'repair', payment_status: 'unpaid', total: 100 };
 const effects = () => ({ reservation: 0, provider: 0, history: 0, audit: 0, mail: 0, notification: 0, writes: 0, settlement: 0, billing: 0 });
 const account = (role, overrides = {}) => ({ id: `user-${role}`, role, shop_id: 'shop-a', customer_id: role === 'customer' ? 'customer-a' : null, revoke_all_before: null, ...overrides });
@@ -74,6 +74,10 @@ const db = {
   },
   async dbAll(sql, params = []) {
     queries.push({ sql, params });
+    if (sql === 'SELECT id::text AS id, is_internal_test_shop FROM shops WHERE id::text = $1') {
+      return shopPolicies.has(params[0])
+        ? [{ id: params[0], is_internal_test_shop: shopPolicies.get(params[0]) }] : [];
+    }
     if (/FROM repair_orders ro/.test(sql)) {
       assert.match(sql, /ro.customer_id = \$1 AND ro.shop_id = \$2/);
       assert.deepEqual(params, ['customer-a', 'shop-a']);
@@ -92,7 +96,7 @@ function scoped(input) {
 }
 mock('../src/services/paymentReservations', {
   PaymentError,
-  async reservePayment(input) { scoped(input); calls.reservation++; return { amountCents: 10000, remainingCents: 10000, idempotencyKey: 'synthetic' }; },
+  async reservePayment(input) { scoped(input); calls.reservation++; return { ro: { ...ro }, amountCents: 10000, remainingCents: 10000, idempotencyKey: 'synthetic' }; },
   metadataFor: () => ({ synthetic: true }),
   async recordProviderResult() { calls.history++; },
   async reconcileReservations(input) { scoped(input); calls.reservation++; calls.audit++; return { reconciled: true }; },
@@ -173,6 +177,18 @@ beforeEach(() => {
   accounts = new Map(roles.map(role => [account(role).id, account(role)]));
   accounts.set('support-actor', account('superadmin', { id: 'support-actor', shop_id: null }));
   revoked = new Set(); linkedCustomer = true; calls = effects(); queries = []; dbFailure = false;
+  shopPolicies = new Map([['shop-a', false], ['shop-b', false]]);
+});
+for (const policy of ['flagged', 'missing']) test(`payment link refuses ${policy} persisted shop policy`, async () => {
+  if (policy === 'flagged') shopPolicies.set('shop-a', true);
+  else shopPolicies.delete('shop-a');
+  const result = await request('/api/payments/link/ro-a', { method: 'POST', bearer: token(),
+    body: { shop_id: 'shop-b', is_internal_test_shop: false } });
+  assert.equal(result.status, policy === 'flagged' ? 409 : 503, result.text);
+  assert.equal(result.body.reason, policy === 'flagged' ? 'INTERNAL_TEST_SHOP' : 'SHOP_POLICY_UNAVAILABLE');
+  assert.equal(result.body.suppressed, true);
+  assert.deepEqual(calls, effects());
+  assert.ok(queries.every(q => /FROM users|FROM revoked_tokens|FROM shops/.test(q.sql)));
 });
 const writes = ['/intent', '/create-intent', '/link/ro-a', '/reconcile/ro-a'];
 for (const role of [...roles, 'constructor', '__proto__', 'toString']) {
