@@ -23,6 +23,15 @@ const requireRole = (minRole) => (req, res, next) => {
   return next();
 };
 
+// Financial writes use exact roles; rank-based administration also includes assistants.
+const requirePaymentAdmin = (req, res, next) => {
+  if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+  if (!['owner', 'admin'].includes(req.user.role)) {
+    return res.status(403).json({ error: 'Owner or admin access required' });
+  }
+  return next();
+};
+
 const requireOwner = requireRole('owner');
 const requireAdmin = requireRole('admin');
 const requireTechnician = requireRole('technician');
@@ -43,6 +52,7 @@ const requireCustomer = (req, res, next) => {
 };
 
 module.exports = {
+  requirePaymentAdmin,
   ROLE_RANK,
   getRoleRank,
   requireRole,

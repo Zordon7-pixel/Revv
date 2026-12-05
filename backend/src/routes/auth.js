@@ -1,6 +1,5 @@
 const router   = require('express').Router();
 const bcrypt   = require('bcryptjs');
-const jwt      = require('jsonwebtoken');
 const crypto   = require('crypto');
 const rateLimit = require('express-rate-limit');
 const { v4: uuidv4 } = require('uuid');
@@ -46,16 +45,15 @@ router.post('/login', async (req, res) => {
       }
     }
 
+    user.role = auth.normalizeRole(user.role);
+    if (!user.role) return res.status(403).json({ error: 'Unsupported account role' });
     if (user.role === 'customer') {
       return res.status(403).json({
         error: 'Customer portal accounts are retired. Use your tracking/payment links from email or SMS.',
       });
     }
 
-    const payload = { id: user.id, shop_id: user.shop_id, role: user.role, jti: uuidv4() };
-    if (user.customer_id) payload.customer_id = user.customer_id;
-
-    const token = jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: '7d' });
+    const token = await auth.issueSessionToken(user);
     res.json({
       token,
       user: {
@@ -97,8 +95,7 @@ router.post('/shop-register', async (req, res) => {
       [userId, shopId, name.trim(), emailNorm, bcrypt.hashSync(password, 10), 'owner']
     );
 
-    const payload = { id: userId, shop_id: shopId, role: 'owner', jti: uuidv4() };
-    const token = jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: '7d' });
+    const token = await auth.issueSessionToken({ id: userId, shop_id: shopId, role: 'owner' });
     // Fire Discord webhook for new shop registration
     sendDiscordEmbed({
       title: '🏪 New Shop Registration',
@@ -188,12 +185,14 @@ router.post('/reset-password', resetPasswordLimiter, async (req, res) => {
 router.get('/me', auth, async (req, res) => {
   try {
     const user = await dbGet(
-      `SELECT u.id, u.name, u.email, u.role, u.shop_id, u.customer_id, s.onboarded
+      `SELECT u.id, u.name, u.email, u.role, u.shop_id, to_jsonb(u)->>'customer_id' AS customer_id, s.onboarded
        FROM users u
        LEFT JOIN shops s ON s.id = u.shop_id
        WHERE u.id = $1`,
       [req.user.id]
     );
+    if (!user) return res.status(401).json({ error: 'Account unavailable' });
+    user.role = req.user.role;
     const shop = await dbGet('SELECT id, name, phone, address, city, state, zip, onboarded FROM shops WHERE id = $1', [user.shop_id]);
     res.json({ user, shop });
   } catch (err) {
@@ -239,8 +238,14 @@ router.post('/logout', auth, async (req, res) => {
 
 router.post('/logout-all', auth, async (req, res) => {
   try {
-    const now = new Date().toISOString();
-    await dbRun('UPDATE users SET revoke_all_before = $1 WHERE id = $2', [now, req.user.id]);
+    // Materialize the row lock before sampling the DB clock. Overlapping logout-all
+    // requests use the latest locked cutoff, and a delayed writer cannot lower it.
+    // UTC text preserves all six fractional digits in the existing TEXT column.
+    await dbRun(`WITH locked AS MATERIALIZED (
+      SELECT id, revoke_all_before FROM users WHERE id = $1 FOR UPDATE
+    ) UPDATE users SET revoke_all_before = to_char(
+      GREATEST(locked.revoke_all_before::timestamptz, clock_timestamp()) AT TIME ZONE 'UTC',
+      'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') FROM locked WHERE users.id = locked.id`, [req.user.id]);
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
