@@ -97,6 +97,7 @@ async function withFixture(t, run) {
     }
     pool = new pg.Pool({ ...cfg, Client: ObservedClient, options: `-c search_path=${schema}` });
     await pool.query(`CREATE TABLE shops (id TEXT PRIMARY KEY, name TEXT NOT NULL, onboarded BOOLEAN DEFAULT TRUE,
+        is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE,
         phone TEXT, address TEXT, city TEXT, state TEXT, zip TEXT);
       CREATE TABLE customers (id UUID PRIMARY KEY, shop_id TEXT REFERENCES shops(id), name TEXT, phone TEXT);
       CREATE TABLE users (id UUID PRIMARY KEY, shop_id TEXT REFERENCES shops(id), name TEXT NOT NULL,

@@ -224,8 +224,20 @@ test('app cannot listen or start jobs after a required designation migration fai
 
 // Dedicated disposable UNIX socket only; never read DATABASE_URL or .env.
 const socket = process.env.REVV_INTERNAL_TEST_PG_SOCKET;
+function assertOwnedSocket() {
+  assert.match(socket || '', /^(?:\/private\/tmp|\/Users\/zordon\/\.hermes\/cache\/scratch)\/revv-t6002-[A-Za-z0-9_-]+\/socket$/);
+  if (socket.startsWith('/Users/zordon/.hermes/cache/scratch/')) {
+    // Accept only this user's actual scratch child, never a symlink to another DB.
+    for (const directory of [path.dirname(socket), socket]) {
+      const stat = fs.lstatSync(directory);
+      assert.equal(stat.isDirectory(), true);
+      assert.equal(stat.uid, process.getuid());
+      assert.equal(fs.realpathSync(directory), directory);
+    }
+  }
+}
 function pgPool(schema = 'public', queries = []) {
-  assert.match(socket || '', /^\/private\/tmp\/revv-t6002-[A-Za-z0-9_-]+\/socket$/);
+  assertOwnedSocket();
   assert.match(schema, /^[a-z0-9_]+$/);
   const { Pool } = require('pg');
   const pool = new Pool({ host: socket, port: 55462, database: 'revv_internal_test_shop_test',
@@ -243,7 +255,7 @@ function pgPool(schema = 'public', queries = []) {
   return pool;
 }
 function psql(sql, expectedStatus = 0) {
-  assert.match(socket || '', /^\/private\/tmp\/revv-t6002-[A-Za-z0-9_-]+\/socket$/);
+  assertOwnedSocket();
   const result = spawnSync('/opt/homebrew/bin/psql', ['-X', '-qAt', '-v', 'ON_ERROR_STOP=1'], {
     input: sql, encoding: 'utf8', timeout: 10000,
     env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', PGHOST: socket,
