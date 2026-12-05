@@ -30,6 +30,11 @@ function load(file, dependencies) {
   return module.exports;
 }
 
+function estimateService(db) {
+  const policy = load('services/shopPolicy.js', { '../db': db });
+  return load('services/estimateAiPolicy.js', { '../db': db, './shopPolicy': policy });
+}
+
 async function fixture(t, type = 'TEXT') {
   assert.equal(process.env.PGHOST, '127.0.0.1', 'Explicit disposable loopback PGHOST required');
   assert.match(process.env.PGDATABASE || '', /^revv_estimate_ai_test(?:_[a-z0-9_]+)?$/, 'Disposable test database only');
@@ -51,7 +56,7 @@ async function fixture(t, type = 'TEXT') {
   await admin.query(`CREATE SCHEMA ${schema}`); created = true;
   const newPool = () => new Pool({ ...config, options: `-c search_path=${schema}`, max: 20 });
   pool = newPool();
-  await pool.query(`CREATE TABLE shops (id ${type} PRIMARY KEY,
+  await pool.query(`CREATE TABLE shops (id ${type} PRIMARY KEY, is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE,
     sms_notifications_enabled BOOLEAN DEFAULT TRUE, email_notifications_enabled BOOLEAN DEFAULT TRUE,
     parts_margin_pct REAL DEFAULT 0.25, materials_margin_pct REAL DEFAULT 0.45,
     sublet_margin_pct REAL DEFAULT 0.05, blended_labor_cost_per_hr REAL, tax_rate REAL DEFAULT 0.07);
@@ -76,9 +81,10 @@ async function fixture(t, type = 'TEXT') {
       return { query: (sql, args) => query(client, sql, args), release: discard => client.release(discard) };
     } },
     dbGet: async (sql, args) => (await query(pool, sql, args)).rows[0],
+    dbAll: async (sql, args) => (await query(pool, sql, args)).rows,
     dbRun: (sql, args) => query(pool, sql, args),
   };
-  const freshService = () => load('services/estimateAiPolicy.js', { '../db': db });
+  const freshService = () => estimateService(db);
   let service = freshService();
   const auth = load('middleware/auth.js', { '../db': db, crypto: require('node:crypto') });
   const settings = load('routes/settings.js', { '../db': db, '../middleware/auth': auth,
@@ -304,14 +310,34 @@ test('real PG: policy revocation serializes with admission and schema errors ret
   await assert.rejects(f.initialize(), { code: 'ESTIMATE_AI_SCHEMA_REQUIRED' });
 });
 
+for (const type of ['TEXT', 'UUID']) test(`real PG ${type}: internal shop policy denies AI without consuming budget`, async t => {
+  const f = await fixture(t, type); await f.enable();
+  await f.sql('UPDATE shops SET is_internal_test_shop = TRUE WHERE id = $1', [f.shop]);
+  assert.deepEqual(await f.admit(f.shop), { status: 'excluded', reason: 'INTERNAL_TEST_SHOP', excluded: true });
+  const parsed = await f.parse();
+  assert.equal(parsed.status, 200);
+  assert.equal(parsed.body.parsed.ai_fallback_reason, 'ai_estimate_unavailable');
+  assert.deepEqual(parsed.body.parsed.line_items, []);
+  assert.equal(f.providerCalls.length, 0);
+  assert.equal((await f.sql('SELECT * FROM estimate_ai_budgets')).rowCount, 0);
+  await f.restart();
+  assert.deepEqual(await f.admit(f.shop), { status: 'excluded', reason: 'INTERNAL_TEST_SHOP', excluded: true });
+  await f.sql('UPDATE shops SET is_internal_test_shop = FALSE WHERE id = $1', [f.shop]);
+  assert.deepEqual(await f.admit(f.shop), { status: 'admitted' });
+});
+
 // Exercise independent Node processes/pools against the same persisted budget.
 test('real PG: separate processes share one quota and no time or user seam', async t => {
   const f = await fixture(t); await f.enable();
   const source = `const fs=require('node:fs'),vm=require('node:vm');
     const {Pool}=require(${JSON.stringify(require.resolve('pg'))}); const pool=new Pool({ssl:false});
+    const policyModule={exports:{}};
+    const db={pool,dbAll:async(sql,args)=>(await pool.query(sql,args)).rows};
+    vm.runInThisContext('(function(require,module,exports){'+fs.readFileSync('backend/src/services/shopPolicy.js','utf8')+'\\n})')(
+      name=>{if(name!=='../db')throw Error('Provider forbidden');return db},policyModule,policyModule.exports);
     const moduleObject={exports:{}};
     vm.runInThisContext('(function(require,module,exports){'+fs.readFileSync('backend/src/services/estimateAiPolicy.js','utf8')+'\\n})')(
-      name=>{if(name!=='../db')throw Error('Provider forbidden');return {pool}},moduleObject,moduleObject.exports);
+      name=>{if(name==='./shopPolicy')return policyModule.exports;if(name!=='../db')throw Error('Provider forbidden');return db},moduleObject,moduleObject.exports);
     (async()=>{const r=await Promise.all(Array.from({length:12},()=>moduleObject.exports.admitEstimateAi('shop-local')));
     process.stdout.write(JSON.stringify(r));await pool.end()})().catch(()=>process.exit(1));`;
   const env = { PATH: process.env.PATH, PGHOST: process.env.PGHOST, PGPORT: process.env.PGPORT,
@@ -326,10 +352,10 @@ test('real PG: separate processes share one quota and no time or user seam', asy
 
 test('real PG: missing/invalid policy, missing schema, invalid budget, DB failures close before provider', async t => {
   const f = await fixture(t); f.time(epoch);
-  assert.deepEqual(await f.admit('missing'), { status: 'unavailable' });
+  assert.deepEqual(await f.admit('missing'), { status: 'unavailable', reason: 'SHOP_POLICY_UNAVAILABLE', excluded: true });
   await f.enable();
   // Fail the admission transaction clock, not the independent auth session projection.
-  for (const pattern of [/SELECT id::text/, /^SELECT clock_timestamp\(\) AS now$/, /SELECT window_started_at/, /INSERT INTO/, /COMMIT/]) {
+  for (const pattern of [/^SELECT id::text AS id, estimate_ai_enabled/, /^SELECT clock_timestamp\(\) AS now$/, /SELECT window_started_at/, /INSERT INTO/, /COMMIT/]) {
     f.fail(sql => pattern.test(sql));
     assert.deepEqual(await f.admit(f.shop), { status: 'unavailable' });
     assert.equal((await f.parse()).body.parsed.ai_fallback_reason, 'ai_estimate_unavailable');
@@ -367,10 +393,13 @@ test('real PG: missing/invalid policy, missing schema, invalid budget, DB failur
 
 test('isolated: invalid identity and unavailable DB never reach provider or runtime DDL', async () => {
   let connections = 0;
-  const service = load('services/estimateAiPolicy.js', { '../db': { pool: { connect: async () => {
+  const service = estimateService({ dbAll: async (_sql, args) => args[0] === 'shop'
+    ? [{ id: 'shop', is_internal_test_shop: false }] : [], pool: { connect: async () => {
     connections++; throw Error('DB unavailable');
-  } } } });
-  for (const id of [undefined, null, '', ' ', {}, 12]) assert.deepEqual(await service.admitEstimateAi(id), { status: 'unavailable' });
+  } } });
+  for (const id of [undefined, null, '', ' ', {}, 12]) assert.deepEqual(await service.admitEstimateAi(id), {
+    status: 'unavailable', reason: 'SHOP_POLICY_UNAVAILABLE', excluded: true,
+  });
   assert.equal(connections, 0);
   assert.deepEqual(await service.admitEstimateAi('shop'), { status: 'unavailable' });
   assert.equal(connections, 1);
@@ -399,6 +428,10 @@ test('isolated: persisted-policy decisions and transaction failures never author
       statements.push(sql);
       assert.doesNotMatch(sql, /\b(?:CREATE|ALTER|DROP)\b/);
       if (scenario.fail?.test(sql)) throw Error('Synthetic failure');
+      if (sql === 'SELECT id::text AS id, is_internal_test_shop FROM shops WHERE id::text = $1') {
+        assert.deepEqual(args, ['shop']);
+        return { rows: [{ id: 'shop', is_internal_test_shop: false }] };
+      }
       if (sql.startsWith('SELECT id::text')) return { rows: scenario.missing ? [] : [{ id: 'shop',
         estimate_ai_enabled: Object.hasOwn(scenario, 'enabled') ? scenario.enabled : true }] };
       if (sql === 'SELECT clock_timestamp() AS now') return { rows: [{ now: new Date(epoch) }] };
@@ -408,7 +441,10 @@ test('isolated: persisted-policy decisions and transaction failures never author
         window_started_at: args[1], admission_count: scenario.savedCount ?? args[2] }] };
       return { rows: [] };
     } };
-    const service = load('services/estimateAiPolicy.js', { '../db': { pool: { connect: async () => client } } });
+    const service = estimateService({
+      dbAll: async (sql, args) => (await client.query(sql, args)).rows,
+      pool: { connect: async () => client },
+    });
     assert.deepEqual(await service.admitEstimateAi('shop'), { status: scenario.expected || 'unavailable' });
     assert.deepEqual(releases, [scenario.discard || false]);
     if (scenario.expected === 'admitted') assert.equal(statements.at(-1), 'COMMIT');
@@ -417,6 +453,27 @@ test('isolated: persisted-policy decisions and transaction failures never author
       assert.ok(statements.every(sql => !/estimate_ai_budgets/.test(sql)), 'No budget touched without persisted true');
     }
   });
+});
+
+test('isolated: internal, missing and invalid shop policy deny before acquiring a budget connection', async () => {
+  for (const rows of [[{ id: 'shop', is_internal_test_shop: true }], [], [{ id: 'shop' }]]) {
+    let reads = 0, connections = 0;
+    const service = estimateService({
+      dbAll: async (sql, args) => {
+        reads++;
+        assert.equal(sql, 'SELECT id::text AS id, is_internal_test_shop FROM shops WHERE id::text = $1');
+        assert.deepEqual(args, ['shop']);
+        return rows;
+      },
+      pool: { connect: () => { connections++; assert.fail('Denied policy reached budget transaction'); } },
+    });
+    const internal = rows[0]?.is_internal_test_shop === true;
+    assert.deepEqual(await service.admitEstimateAi('shop'), {
+      status: internal ? 'excluded' : 'unavailable',
+      reason: internal ? 'INTERNAL_TEST_SHOP' : 'SHOP_POLICY_UNAVAILABLE', excluded: true,
+    });
+    assert.equal(reads, 1); assert.equal(connections, 0);
+  }
 });
 
 test('isolated: startup connection failures carry the required-schema error', async () => {

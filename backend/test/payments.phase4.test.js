@@ -51,9 +51,9 @@ function consumers(db, money, provider = {}) {
   });
   return { router, calls, reservations, billing };
 }
-function fixture({ total=10000, paid=2500, ro: overrides={}, ledger=[], attempts=[], provider={}, failPersistence=false }={}) {
+function fixture({ total=10000, paid=2500, ro: overrides={}, ledger=[], attempts=[], provider={}, failPersistence=false, shopPolicyRows }={}) {
   const writes=[], queries=[];
-  const shops=[{id:'shop',is_internal_test_shop:false},{id:'other',is_internal_test_shop:false}];
+  const shops=shopPolicyRows ?? [{id:'shop',is_internal_test_shop:false},{id:'other',is_internal_test_shop:false}];
   const ro = { id:'ro', shop_id:'shop', payment_status:'unpaid', ...overrides };
   let committed = false;
   const client = { release() {}, query: async (sql, params=[]) => {
@@ -93,6 +93,18 @@ function fixture({ total=10000, paid=2500, ro: overrides={}, ledger=[], attempts
     checkout:wrap(provider.checkout || (async()=>({id:'cs_mock',url:'https://mock.invalid'}))) });
   return {...f,writes,queries,attempts,db,money};
 }
+test('payment unit fixture retains actual policy denial for flagged and missing shops',async()=> {
+  for(const [shopPolicyRows,status,reason] of [
+    [[{id:'shop',is_internal_test_shop:true}],409,'INTERNAL_TEST_SHOP'],
+    [[],503,'SHOP_POLICY_UNAVAILABLE'],
+  ]) {
+    const f=fixture({shopPolicyRows}),result=await invoke(f.router,'/intent',{ro_id:'ro'});
+    assert.equal(result.statusCode,status);
+    assert.deepEqual(result.body,{error:reason,reason,suppressed:true,excluded:true});
+    assert.equal(f.calls.length,0);assert.deepEqual(f.writes,[]);assert.deepEqual(f.attempts,[]);
+    assert.equal(f.queries.at(-1),'ROLLBACK');
+  }
+});
 for (const alias of ['/intent','/create-intent']) {
   for (const [label,amount,partial,expected] of [
     ['default',undefined,false,7500],['full',7500,false,7500],['partial',1,true,1],
@@ -324,7 +336,7 @@ test('real PostgreSQL payment reservations, parallel creation and settlement (mo
       try {
         await admin.query(`CREATE SCHEMA ${schema}`); created=true;
         raw=new Pool({...config,options:`-c search_path=${schema}`,max:10});
-        await raw.query(`CREATE TABLE shops(id ${identityType} PRIMARY KEY,tax_rate NUMERIC DEFAULT 0);
+        await raw.query(`CREATE TABLE shops(id ${identityType} PRIMARY KEY, is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE,tax_rate NUMERIC DEFAULT 0);
           CREATE TABLE users(id ${identityType} PRIMARY KEY,shop_id ${identityType},role TEXT);
           CREATE TABLE notifications(id TEXT PRIMARY KEY,shop_id ${identityType},user_id ${identityType},type TEXT,title TEXT,body TEXT,ro_id ${identityType},read BOOLEAN DEFAULT FALSE,created_at TIMESTAMPTZ DEFAULT NOW());
           CREATE TABLE repair_orders(id ${identityType} PRIMARY KEY,shop_id ${identityType} NOT NULL,ro_number TEXT,
@@ -356,7 +368,7 @@ test('real PostgreSQL payment reservations, parallel creation and settlement (mo
           }};
         },query:()=>{throw Error('money query escaped locked client');}};
         const db={pool:adapter,dbGet:async(sql,args)=>(await raw.query(sql,args)).rows[0],
-          dbAll:async()=>[],dbRun:(sql,args)=>raw.query(sql,args)};
+          dbAll:async(sql,args)=>(await raw.query(sql,args)).rows,dbRun:(sql,args)=>raw.query(sql,args)};
         const money=load('services/roMoney.js',{'../db':db});
         const makeRo=async()=> {
           const id=randomUUID();
@@ -379,6 +391,19 @@ test('real PostgreSQL payment reservations, parallel creation and settlement (mo
         };
         const lifecycleDb={...db,dbGet:async(sql,args)=>
           /row_to_json|quickbooks_sync_enabled/.test(sql)?null:db.dbGet(sql,args)};
+        await t.test('real shop policy denies flagged and missing shops before money or provider writes',async()=> {
+          const ro=await makeRo(),f=consumers(db,money),before=await invariant(ro);
+          await raw.query('UPDATE shops SET is_internal_test_shop=TRUE WHERE id=$1',[shop]);
+          try {
+            const denied=await createIntent(f,ro);
+            assert.equal(denied.statusCode,409);assert.equal(denied.body.reason,'INTERNAL_TEST_SHOP');
+            await assert.rejects(f.reservations.reservePayment({roId:ro,shopId:shop,kind:'intent'}),
+              error=>error.status===409&&error.reason==='INTERNAL_TEST_SHOP');
+            const missing=await invoke(f.router,'/link/:roId',{},'owner',randomUUID(),ro);
+            assert.equal(missing.statusCode,503);assert.equal(missing.body.reason,'SHOP_POLICY_UNAVAILABLE');
+            assert.equal(f.calls.length,0);assert.deepEqual(await invariant(ro),before);
+          } finally {await raw.query('UPDATE shops SET is_internal_test_shop=FALSE WHERE id=$1',[shop]);}
+        });
         for (const operation of ['reserve','settle','settleReserved','manual']) for (const deleteFirst of [true,false]) {
           await t.test(`DELETE vs ${operation}, delete first=${deleteFirst}`,async()=> {
             const ro=await makeRo(),f=consumers(db,money),router=rosRouter(lifecycleDb,f.reservations);

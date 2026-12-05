@@ -89,7 +89,7 @@ for (const type of ['TEXT', 'UUID']) test(`real PostgreSQL revisions ${type}: se
   try {
     await admin.query(`CREATE SCHEMA "${schema}"`); owned = true;
     pool = new Pool({ connectionString, options: `-c search_path=${schema}`, max: 10, connectionTimeoutMillis: 3000 });
-    await pool.query(`CREATE TABLE shops(id ${type} PRIMARY KEY, tax_rate NUMERIC(8,4));
+    await pool.query(`CREATE TABLE shops(id ${type} PRIMARY KEY, is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE, tax_rate NUMERIC(8,4));
       CREATE TABLE users(id ${type} PRIMARY KEY, shop_id ${type}, role TEXT, revoke_all_before TIMESTAMPTZ);
       CREATE TABLE revoked_tokens(id TEXT PRIMARY KEY, token_jti TEXT);
       CREATE TABLE repair_orders(id ${type} PRIMARY KEY, shop_id ${type} NOT NULL REFERENCES shops(id),
@@ -113,7 +113,7 @@ for (const type of ['TEXT', 'UUID']) test(`real PostgreSQL revisions ${type}: se
     await ensurePanelEstimator(pool); await ensurePanelEstimator(pool);
     const id = () => type === 'TEXT' ? `text-${randomUUID()}` : randomUUID();
     const shopId = id(), foreignShop = id(), actorId = id();
-    await pool.query('INSERT INTO shops VALUES ($1,0.1),($2,0.1)', [shopId, foreignShop]);
+    await pool.query('INSERT INTO shops(id,tax_rate) VALUES ($1,0.1),($2,0.1)', [shopId, foreignShop]);
     await pool.query("INSERT INTO users(id,shop_id,role) VALUES ($1,$2,'owner')", [actorId,shopId]);
     const newScope = async (shop = shopId) => {
       const roId = id();
@@ -204,7 +204,7 @@ for (const type of ['TEXT', 'UUID']) test(`real PostgreSQL revisions ${type}: se
     await t.test('direct service: changed posted payments invalidate preview, changed private settings invalidate version', async () => {
       // A ledger without authoritative lines cannot support a tax change yet.
       const paidShop = id();
-      await pool.query('INSERT INTO shops VALUES ($1,0.1)', [paidShop]);
+      await pool.query('INSERT INTO shops(id,tax_rate) VALUES ($1,0.1)', [paidShop]);
       const scope = await newScope(paidShop), request = await prepare(scope);
       await pool.query('INSERT INTO ro_payments VALUES ($1,$2,$3,1000,\'paid\')', [randomUUID(),paidShop,scope.roId]);
       await assert.rejects(pool.query('UPDATE shops SET tax_rate=0.2 WHERE id=$1', [paidShop]),
@@ -217,7 +217,7 @@ for (const type of ['TEXT', 'UUID']) test(`real PostgreSQL revisions ${type}: se
     });
 
     for (const paymentKind of ['deposit','pending link']) await t.test(`selected replacement after ${paymentKind} respects final floor and immutable snapshots`, async () => {
-      const shop = id(); await pool.query('INSERT INTO shops VALUES ($1,0.1)', [shop]);
+      const shop = id(); await pool.query('INSERT INTO shops(id,tax_rate) VALUES ($1,0.1)', [shop]);
       const scope = await newScope(shop), first = await commit(scope);
       // Exercise an optional-schema deployment with no amount_paid_cents column.
       await pool.query(`CREATE TABLE IF NOT EXISTS ro_payment_attempts(id TEXT PRIMARY KEY,shop_id TEXT,ro_id TEXT,

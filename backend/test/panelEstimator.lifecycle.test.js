@@ -54,7 +54,7 @@ test('L1 real PostgreSQL and mounted production lifecycle/payment handlers', { t
   try {
     await admin.query(`CREATE SCHEMA ${schema}`); owned = true;
     raw = new Pool({ ...config, options: `-c search_path=${schema}`, max: 12 });
-    await raw.query(`CREATE TABLE shops(id TEXT PRIMARY KEY, tax_rate NUMERIC DEFAULT 0.1, name TEXT,
+    await raw.query(`CREATE TABLE shops(id TEXT PRIMARY KEY, is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE, tax_rate NUMERIC DEFAULT 0.1, name TEXT,
         email_notifications_enabled BOOLEAN DEFAULT FALSE, quickbooks_sync_enabled BOOLEAN DEFAULT FALSE,
         quickbooks_realm_id TEXT, quickbooks_refresh_token TEXT);
       CREATE TABLE users(id TEXT PRIMARY KEY, shop_id TEXT, role TEXT, name TEXT, customer_id TEXT,

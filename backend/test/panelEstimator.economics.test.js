@@ -208,7 +208,7 @@ test('L2 real PostgreSQL frozen economics and mounted production RO/dashboard/re
   try {
     await admin.query(`CREATE SCHEMA ${schema}`); owned = true;
     pool = new Pool({ ...config, options: `-c search_path=${schema}`, max: 8 });
-    await pool.query(`CREATE TABLE shops(id TEXT PRIMARY KEY, tax_rate NUMERIC DEFAULT 0,
+    await pool.query(`CREATE TABLE shops(id TEXT PRIMARY KEY, is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE, tax_rate NUMERIC DEFAULT 0,
         labor_rate NUMERIC DEFAULT 100, blended_labor_cost_per_hr NUMERIC DEFAULT 40,
         parts_margin_pct NUMERIC DEFAULT 40, materials_margin_pct NUMERIC DEFAULT 40, sublet_margin_pct NUMERIC DEFAULT 40);
       CREATE TABLE users(id TEXT PRIMARY KEY, shop_id TEXT, role TEXT, name TEXT, customer_id TEXT, revoke_all_before TIMESTAMPTZ);

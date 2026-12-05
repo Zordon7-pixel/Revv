@@ -21,7 +21,8 @@ function load(file, mocks) {
 }
 function services(db) {
   const money = load('services/roMoney.js', { '../db': db });
-  return { money, payments: load('services/paymentReservations.js', { '../db': db, './roMoney': money }) };
+  const policy = load('services/shopPolicy.js', { '../db': db });
+  return { money, payments: load('services/paymentReservations.js', { '../db': db, './roMoney': money, './shopPolicy': policy }) };
 }
 function routes(db, payments) {
   const next = (_req,_res,next) => next();
@@ -82,7 +83,7 @@ test('real PostgreSQL Phase D financial mutation and bulk deletion closure', {ti
       try {
         await admin.query(`CREATE SCHEMA ${schema}`); created=true;
         raw=new Pool({...config,options:`-c search_path=${schema}`,application_name:schema,max:8});
-        await raw.query(`CREATE TABLE shops(id ${type} PRIMARY KEY,tax_rate NUMERIC DEFAULT 0.1);
+        await raw.query(`CREATE TABLE shops(id ${type} PRIMARY KEY, is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE,tax_rate NUMERIC DEFAULT 0.1);
           CREATE TABLE repair_orders(id ${type} PRIMARY KEY,shop_id ${type},status TEXT DEFAULT 'estimate',
             tax NUMERIC DEFAULT 10,total NUMERIC DEFAULT 100,estimate_amount NUMERIC DEFAULT 100,payment_status TEXT DEFAULT 'unpaid',
             payment_received INTEGER DEFAULT 0,paid_amount INTEGER,paid_at TEXT,payment_received_at TEXT,

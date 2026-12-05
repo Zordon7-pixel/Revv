@@ -7,7 +7,7 @@ for(const idType of ['TEXT','UUID']) test(`parts delivery lifecycle and boundari
   const root=new Pool({connectionString:url,ssl:false});const schema=`delivery_${randomUUID().replaceAll('-','')}`;await root.query(`CREATE SCHEMA ${schema}`);
   const db=new Pool({connectionString:url,ssl:false,options:`-c search_path=${schema}`});let server;
   t.after(async()=>{if(server)await new Promise(r=>server.close(r));await db.end();await root.query(`DROP SCHEMA ${schema} CASCADE`);await root.end();});
-  await db.query(`CREATE TABLE shops(id ${idType} PRIMARY KEY,name TEXT,phone TEXT,address TEXT,city TEXT,state TEXT,zip TEXT,tracking_api_key TEXT,sms_notifications_enabled BOOLEAN,email_notifications_enabled BOOLEAN);
+  await db.query(`CREATE TABLE shops(id ${idType} PRIMARY KEY, is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE,name TEXT,phone TEXT,address TEXT,city TEXT,state TEXT,zip TEXT,tracking_api_key TEXT,sms_notifications_enabled BOOLEAN,email_notifications_enabled BOOLEAN);
     CREATE TABLE users(id ${idType} PRIMARY KEY,shop_id ${idType},role TEXT,customer_id ${idType},revoke_all_before TIMESTAMPTZ);
     CREATE TABLE revoked_tokens(id TEXT,token_jti TEXT);
     CREATE TABLE customers(id ${idType},shop_id ${idType},name TEXT,phone TEXT,email TEXT,sms_consent BOOLEAN,sms_consent_at TIMESTAMPTZ,sms_consent_method TEXT,sms_consent_by TEXT,email_consent BOOLEAN,preferred_contact_method TEXT);
@@ -102,6 +102,22 @@ for(const idType of ['TEXT','UUID']) test(`parts delivery lifecycle and boundari
       const history=(await api(`/parts/${part.id}/delivery-history`)).data.events.find(e=>e.revision===part.delivery_revision).notification;
       assert.deepEqual(stored,part.notification);assert.deepEqual(history,stored);assert.ok(!JSON.stringify(history).includes('SECRET'));
     } finally {paths.forEach((path,i)=>{if(cached[i])require.cache[path]=cached[i];else delete require.cache[path]});}
+  });
+  await t.test('flagged and missing shop policy preserve notification history without provider calls',async()=>{
+    const {notifyPartUpdate}=require('../src/services/partsNotifications');
+    const snapshot=async()=>({
+      notifications:(await db.query('SELECT * FROM parts_delivery_notifications ORDER BY shop_id,part_id,revision')).rows,
+      cooldowns:(await db.query('SELECT * FROM parts_notification_cooldowns ORDER BY shop_id,customer_id,channel')).rows,
+    });
+    const before=await snapshot(),providers={sendSMS:()=>assert.fail('Policy denied SMS'),sendMail:()=>assert.fail('Policy denied email')};
+    await db.query('UPDATE shops SET is_internal_test_shop=TRUE WHERE id=$1',[a]);
+    try {
+      assert.deepEqual(await notifyPartUpdate(db,a,part,part.delivery_revision-1,providers),
+        {status:'suppressed',reason:'INTERNAL_TEST_SHOP',channels:[]});
+      assert.deepEqual(await notifyPartUpdate(db,randomUUID(),part,part.delivery_revision-1,providers),
+        {status:'suppressed',reason:'SHOP_POLICY_UNAVAILABLE',channels:[]});
+      assert.deepEqual(await snapshot(),before);
+    } finally {await db.query('UPDATE shops SET is_internal_test_shop=FALSE WHERE id=$1',[a]);}
   });
   await t.test('received and cancelled orders leave pending board; no inventory side effect',async()=>{
     assert.ok((await api('/parts/all-pending')).data.parts.some(p=>p.id===part.id));

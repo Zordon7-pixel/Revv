@@ -49,7 +49,7 @@ async function fixture(t, type) {
   await admin.query(`CREATE SCHEMA ${schema}`); created = true;
   const newPool = () => new Pool({ ...config, options: `-c search_path=${schema}`, max: 12 });
   pool = newPool();
-  await pool.query(`CREATE TABLE shops(id ${type} PRIMARY KEY, tax_rate NUMERIC DEFAULT 0);
+  await pool.query(`CREATE TABLE shops(id ${type} PRIMARY KEY, is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE, tax_rate NUMERIC DEFAULT 0);
     CREATE TABLE users(id ${type} PRIMARY KEY, shop_id ${type}, role TEXT, revoke_all_before TIMESTAMPTZ);
     CREATE TABLE repair_orders(id ${type} PRIMARY KEY, shop_id ${type}, ro_number TEXT DEFAULT 'SYNTHETIC',
       payment_status TEXT DEFAULT 'unpaid', payment_received INTEGER DEFAULT 0, stripe_payment_intent_id TEXT,
@@ -101,14 +101,15 @@ async function fixture(t, type) {
   };
   let sharedNotifications;
   function mount() {
-    const stripe = load('services/stripe.js', { stripe: function SyntheticStripe() { return provider; } });
+    const policy = load('services/shopPolicy.js', { '../db': db });
+    const stripe = load('services/stripe.js', { './shopPolicy': policy, stripe: function SyntheticStripe() { return provider; } });
     sharedNotifications = load('services/notifications.js', { '../db': db });
     const money = load('services/roMoney.js', { '../db': db });
     service = load('services/paymentReservations.js', { '../db': db, './roMoney': money,
-      './stripe': stripe, './notifications': sharedNotifications });
+      './shopPolicy': policy, './stripe': stripe, './notifications': sharedNotifications });
     auth = load('middleware/auth.js', { '../db': db });
     const payments = load('routes/payments.js', { '../db': db, '../middleware/auth': auth, '../middleware/roles': roles,
-      '../services/stripe': stripe, '../services/paymentReservations': service, '../services/roMoney': money,
+      '../services/shopPolicy': policy, '../services/stripe': stripe, '../services/paymentReservations': service, '../services/roMoney': money,
       '../services/notifications': { createNotification: forbidden }, '../services/mailer': { sendMail: forbidden },
       '../services/emailTemplates': { paymentConfirmationEmail: forbidden },
       '../services/customerBilling': { createPaymentCheckoutLinkForRo: forbidden, sendClosedPaidInvoiceEmail: forbidden } });
@@ -174,11 +175,12 @@ function refused(response) {
 }
 
 test('offline registered webhook signature gate rejects forged/tampered bodies before the settlement service', async () => {
-  const stripe = load('services/stripe.js', { stripe: function SyntheticStripe() { return { webhooks }; } });
+  const policy = load('services/shopPolicy.js', { '../db': { dbAll: () => assert.fail('Signature verification must not read policy') } });
+  const stripe = load('services/stripe.js', { './shopPolicy': policy, stripe: function SyntheticStripe() { return { webhooks }; } });
   let calls = 0;
   const forbidden = () => assert.fail('Unexpected notification or external delivery');
   const router = load('routes/payments.js', { '../db': {}, '../middleware/auth': forbidden, '../middleware/roles': roles,
-    '../services/stripe': stripe, '../services/paymentReservations': { settlePaymentEvent: async () => { calls++; return null; } },
+    '../services/shopPolicy': policy, '../services/stripe': stripe, '../services/paymentReservations': { settlePaymentEvent: async () => { calls++; return null; } },
     '../services/notifications': { createNotification: forbidden }, '../services/mailer': { sendMail: forbidden },
     '../services/emailTemplates': {}, '../services/customerBilling': {},
     '../services/roMoney': load('services/roMoney.js', { '../db': { pool: { query: forbidden }, dbGet: forbidden } }) });
@@ -198,6 +200,20 @@ test('offline registered webhook signature gate rejects forged/tampered bodies b
 });
 
 for (const type of ['TEXT', 'UUID']) {
+  test(`${type}: persisted internal policy refuses signed late success without evidence or provider effects`, async t => {
+    const f = await fixture(t, type), a = await f.make();
+    await f.pool.query('UPDATE shops SET is_internal_test_shop=TRUE WHERE id=$1', [f.shop]);
+    const before = await f.facts(), counts = await f.counts(), calls = f.calls();
+    for (const restart of [false, true]) {
+      if (restart) await f.restart();
+      const response = await f.send(a.intentEvent);
+      assert.deepEqual(response, { status: 409, body: {
+        error: 'INTERNAL_TEST_SHOP', reason: 'INTERNAL_TEST_SHOP', suppressed: true, excluded: true,
+      } });
+      assert.deepEqual(await f.facts(), before); assert.deepEqual(await f.counts(), counts);
+      assert.deepEqual(f.calls(), calls);
+    }
+  });
   for (const kind of ['intent', 'checkout']) test(`${type}/${kind}: released success persists once across concurrent representations, restart and role-scoped API`, { timeout: 60000 }, async t => {
     const f = await fixture(t, type), a = await f.make(kind, { failedLedger: true });
     // A new attempt has already consumed some released capacity; late success

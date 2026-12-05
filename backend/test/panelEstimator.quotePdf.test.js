@@ -184,7 +184,7 @@ for (const type of ['TEXT','UUID']) test(`A2 PostgreSQL ${type}: real JWT HTTP P
   try {
     await admin.query(`CREATE SCHEMA ${schema}`); owned = true;
     raw = new Pool({ ...config, options: `-c search_path=${schema}`, max: 12 });
-    await raw.query(`CREATE TABLE shops(id ${type} PRIMARY KEY, tax_rate NUMERIC, name TEXT, phone TEXT);
+    await raw.query(`CREATE TABLE shops(id ${type} PRIMARY KEY, is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE, tax_rate NUMERIC, name TEXT, phone TEXT);
       CREATE TABLE users(id ${type} PRIMARY KEY,shop_id ${type},role TEXT,revoke_all_before TIMESTAMPTZ);
       CREATE TABLE revoked_tokens(id TEXT PRIMARY KEY,token_jti TEXT);
       CREATE TABLE repair_orders(id ${type} PRIMARY KEY,shop_id ${type} NOT NULL REFERENCES shops(id),

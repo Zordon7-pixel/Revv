@@ -25,7 +25,7 @@ async function fixture(t) {
   await root.query(`CREATE SCHEMA ${schema}`);
   const db = new Pool({connectionString:url,ssl:false,options:`-c search_path=${schema}`});
   t.after(async()=>{await db.end();await root.query(`DROP SCHEMA ${schema} CASCADE`);await root.end();});
-  await db.query(`CREATE TABLE shops(id TEXT PRIMARY KEY,name TEXT,sms_notifications_enabled BOOLEAN,email_notifications_enabled BOOLEAN);
+  await db.query(`CREATE TABLE shops(id TEXT PRIMARY KEY, is_internal_test_shop BOOLEAN NOT NULL DEFAULT FALSE,name TEXT,sms_notifications_enabled BOOLEAN,email_notifications_enabled BOOLEAN);
     CREATE TABLE customers(id TEXT,shop_id TEXT,phone TEXT,email TEXT,sms_consent BOOLEAN,sms_consent_at TIMESTAMPTZ,sms_consent_method TEXT,sms_consent_by TEXT,email_consent BOOLEAN,preferred_contact_method TEXT,PRIMARY KEY(shop_id,id));
     CREATE TABLE repair_orders(id TEXT PRIMARY KEY,shop_id TEXT,customer_id TEXT,ro_number TEXT);
     CREATE TABLE parts_orders(id TEXT PRIMARY KEY,shop_id TEXT,ro_id TEXT,status TEXT,quantity INTEGER);`);
@@ -172,4 +172,16 @@ test('real PG: a late known denial cannot delete a newer claim',options,async t=
   const next=await f.event();assert.equal((await f.send(next)).channels[0].status,'accepted');
   release({ok:false,reason:'opted_out',provider_attempted:false});await pending;
   assert.equal((await f.send(await f.event())).channels[0].reason,'cooldown');
+});
+
+test('real PG: flagged and missing shop policy cannot claim cooldowns or contact providers',options,async t=>{
+  const f=await fixture(t),part=await f.event();
+  await f.db.query('UPDATE shops SET is_internal_test_shop=TRUE WHERE id=$1',[part.shop_id]);
+  const result=await worker(f.schema,part);
+  assert.deepEqual(result,{sms:0,email:0,result:{status:'suppressed',reason:'INTERNAL_TEST_SHOP',channels:[]}});
+  assert.deepEqual(await f.send({...part,shop_id:'missing-shop'},{sendSMS:()=>assert.fail(),sendMail:()=>assert.fail()}),
+    {status:'suppressed',reason:'SHOP_POLICY_UNAVAILABLE',channels:[]});
+  assert.deepEqual(await f.windows(),[]);assert.equal(await f.stored(part),undefined);
+  await f.db.query('UPDATE shops SET is_internal_test_shop=FALSE WHERE id=$1',[part.shop_id]);
+  assert.ok((await f.send(part)).channels.every(c=>c.status==='accepted'));
 });
