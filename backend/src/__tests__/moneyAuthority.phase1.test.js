@@ -6,6 +6,13 @@ const express = require('express');
 // Preserve the real pure decimal helper used transitively by panel approvals.
 const { exactMoney } = require('../services/roMoney');
 
+// Persisted synthetic policy rows feed the real resolver, including locked reads.
+const shopPolicyQuery = 'SELECT id::text AS id, is_internal_test_shop FROM shops WHERE id::text = $1';
+async function fixtureRows(sql, params = []) {
+  return sql === shopPolicyQuery && params[0] === 'shop-1'
+    ? [{ id: 'shop-1', is_internal_test_shop: false }] : [];
+}
+
 function installMock(relativePath, exportsValue) {
   const resolved = require.resolve(relativePath);
   require.cache[resolved] = {
@@ -84,7 +91,18 @@ function installRosMocks({ paymentStatus = 'partial' } = {}) {
 
   const calls = { dbRun: [] };
   installMock('../db', {
-    pool: {},
+    pool: { async connect() { return {
+      release() {},
+      async query(sql, params) {
+        if (/^(BEGIN|COMMIT|ROLLBACK)/.test(sql)) return { rows: [] };
+        if (sql === shopPolicyQuery) return { rows: await fixtureRows(sql, params) };
+        if (/^SELECT/.test(sql)) {
+          const row = await require('../db').dbGet(sql, params);
+          return { rows: row ? [row] : [] };
+        }
+        return require('../db').dbRun(sql, params);
+      },
+    }; } },
     async dbGet(sql, params = []) {
       const text = String(sql);
       if (/SELECT \* FROM repair_orders WHERE id = \$1 AND shop_id = \$2/.test(text)) {
@@ -98,7 +116,7 @@ function installRosMocks({ paymentStatus = 'partial' } = {}) {
       }
       return null;
     },
-    async dbAll() { return []; },
+    dbAll: fixtureRows,
     async dbRun(sql, params = []) {
       calls.dbRun.push({ sql: String(sql), params });
       return { rowCount: 1 };
@@ -154,6 +172,7 @@ function installPaymentsMocks({ paidCents = 0, owedCents = 10000 } = {}) {
   const state = { repairOrderUpdate: null, createIntentCalled: false };
   const client = { release() {}, async query(sql, params = []) {
     state.queries.push(String(sql));
+    if (sql === shopPolicyQuery) return { rows: await fixtureRows(sql, params) };
     if (/SELECT \* FROM repair_orders/.test(sql)) {
       assert.match(sql, /shop_id = \$2 FOR UPDATE/);
       return { rows: [{ id: params[0], shop_id: params[1], ro_number: 'RO-1', customer_id: null }] };
@@ -164,14 +183,18 @@ function installPaymentsMocks({ paidCents = 0, owedCents = 10000 } = {}) {
   state.queries = [];
   installMock('../db', {
     pool: { connect: async () => client, query: () => { throw Error('Money escaped transaction'); } },
-    async dbGet() { return null; }, async dbAll() { return []; },
+    async dbGet() { return null; }, dbAll: fixtureRows,
     async dbRun() { throw Error('Payment write escaped transaction'); },
   });
   installMock('../middleware/auth', (req, _res, next) => {
     req.user = { id: 'user-1', role: 'admin', shop_id: 'shop-1' };
     next();
   });
-  installMock('../middleware/roles', { requireTechnician: (_req, _res, next) => next() });
+  installMock('../middleware/roles', {
+    requireTechnician: (_req, _res, next) => next(),
+    requirePaymentAdmin: (req, res, next) => ['owner', 'admin'].includes(req.user?.role)
+      ? next() : res.status(403).json({ error: 'Owner or admin access required' }),
+  });
   installMock('../services/stripe', {
     getStripeClient: () => ({}),
     createPaymentIntent: async (...args) => {

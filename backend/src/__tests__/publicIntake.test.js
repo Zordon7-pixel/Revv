@@ -4,6 +4,12 @@ const { Readable, Writable } = require('node:stream');
 const express = require('express');
 const jwt = require('jsonwebtoken');
 
+// One synthetic DB clock sample also supplies the issuer-shaped claims.
+const sessionNowUs = String(BigInt(Date.now()) * 1000n);
+const sessionIat = Number(BigInt(sessionNowUs) / 1000000n);
+const sessionClaims = () => ({ jti: require('node:crypto').randomUUID(),
+  iat: sessionIat, exp: sessionIat + 604800, issued_at_us: sessionNowUs });
+
 const A = '11111111-1111-4111-8111-111111111111';
 const B = '22222222-2222-4222-8222-222222222222';
 const UNKNOWN = '99999999-9999-4999-8999-999999999999';
@@ -72,6 +78,8 @@ function fixture() {
     { id: A, is_internal_test_shop: false, name: 'Oldest private shop', logo_url: '/uploads/old.png', public_intake_slug: 'aaaaaaaaaaaaaaaaaaaaaaaaaa' },
     { id: B, is_internal_test_shop: false, name: 'Selected private shop', logo_url: '/uploads/selected.png', public_intake_slug: 'bbbbbbbbbbbbbbbbbbbbbbbbbb' },
   ];
+  const users = shops.flatMap(shop => ['owner', 'admin', 'assistant', 'staff', 'technician', 'employee', 'customer', 'superadmin']
+    .map(role => ({ id: `${shop.id}-${role}`, shop_id: shop.id, role, customer_id: null, cutoff_us: null, now_us: sessionNowUs })));
   const calls = [], writes = [], embeds = [], estimates = [], appointments = [];
   let fail = false;
   let failWrite = false;
@@ -79,7 +87,8 @@ function fixture() {
     async dbGet(sql, params = []) {
       calls.push({ sql, params });
       if (fail) throw new Error('Private DB detail synthetic@example.test');
-      if (sql.includes('FROM users')) return null;
+      if (sql.includes('FROM users')) return users.find(user => user.id === params[0]) || null;
+      if (sql.includes('FROM revoked_tokens')) return null;
       if (sql.includes('FROM ro_ratings')) return { avg_rating: null, review_count: 0 };
       if (sql.startsWith('UPDATE shops')) {
         const shop = shops.find(s => s.id === params[1]);
@@ -137,7 +146,7 @@ function fixture() {
   let sequence = 1;
   async function request(method, url, body, { role, shop = B, ip } = {}) {
     const headers = { 'content-type': 'application/json' };
-    if (role) headers.authorization = `Bearer ${jwt.sign({ id: 'fixture-user', shop_id: shop, role }, process.env.JWT_SECRET)}`;
+    if (role) headers.authorization = `Bearer ${jwt.sign({ id: `${shop}-${role}`, shop_id: shop, role, ...sessionClaims() }, process.env.JWT_SECRET, { algorithm: 'HS256' })}`;
     const response = await inject(app, { method, url, headers, body: Buffer.from(JSON.stringify(body || {})), ip: ip || `127.0.0.${sequence++}` });
     await new Promise(resolve => setImmediate(resolve));
     return response;
@@ -365,10 +374,19 @@ test('SQL base32 final masking matches RFC 4648 known bytes; helper uses all 128
 
 
 test('shop registration explicitly inserts the randomBytes slug instead of relying on UUID default', async t => {
-  const writes = [];
+  const writes = [], users = [];
   install('../db', {
-    dbGet: async () => null,
-    dbRun: async (sql, params) => { writes.push({ sql, params }); return { rowCount: 1 }; },
+    dbGet: async (sql, params) => {
+      if (sql.includes('FROM users WHERE id = $1')) return users.find(user => user.id === params[0]) || null;
+      if (sql === 'SELECT id FROM users WHERE LOWER(email) = $1') return null;
+      throw Error(`Unexpected registration query: ${sql}`);
+    },
+    dbRun: async (sql, params) => {
+      writes.push({ sql, params });
+      if (sql.startsWith('INSERT INTO users')) users.push({ id: params[0], shop_id: params[1], role: params[5],
+        customer_id: null, cutoff_us: null, now_us: sessionNowUs });
+      return { rowCount: 1 };
+    },
   });
   install('../services/mailer', { sendMail: async () => null });
   install('../utils/discord', { sendDiscordEmbed: async () => null });
@@ -376,7 +394,7 @@ test('shop registration explicitly inserts the randomBytes slug instead of relyi
   t.mock.method(crypto, 'randomBytes', size => { assert.equal(size, 16); return Buffer.alloc(16, 255); });
   // Keep bcrypt's own randomness separate from the slug entropy witness.
   install('bcryptjs', { hashSync: () => 'synthetic-hash' });
-  for (const id of ['../services/publicShop', '../routes/auth']) delete require.cache[require.resolve(id)];
+  for (const id of ['../services/publicShop', '../routes/auth', '../middleware/auth']) delete require.cache[require.resolve(id)];
   const app = express();
   app.use(express.json());
   app.use('/api/auth', require('../routes/auth'));
@@ -388,5 +406,5 @@ test('shop registration explicitly inserts the randomBytes slug instead of relyi
   const insert = writes.find(({ sql }) => sql.startsWith('INSERT INTO shops'));
   assert.equal(insert.sql, 'INSERT INTO shops (id, name, public_intake_slug, is_internal_test_shop) VALUES ($1, $2, $3, FALSE)');
   assert.deepEqual(insert.params, [response.json.user.shop_id, 'Synthetic Shop', '77777777777777777777777774']);
-  for (const id of ['../services/publicShop', '../routes/auth', 'bcryptjs']) delete require.cache[require.resolve(id)];
+  for (const id of ['../services/publicShop', '../routes/auth', '../middleware/auth', 'bcryptjs']) delete require.cache[require.resolve(id)];
 });

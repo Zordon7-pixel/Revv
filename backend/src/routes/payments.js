@@ -1,7 +1,7 @@
 const express = require('express');
 const { dbGet, dbAll } = require('../db');
 const auth = require('../middleware/auth');
-const { requireTechnician } = require('../middleware/roles');
+const { requireTechnician, requirePaymentAdmin } = require('../middleware/roles');
 const { createNotification } = require('../services/notifications');
 const { getStripeClient, createPaymentIntent, constructWebhookEvent } = require('../services/stripe');
 const { sendMail } = require('../services/mailer');
@@ -55,10 +55,10 @@ router.post('/reconcile/:roId', auth, (req, res, next) => {
   }
 });
 
-router.post('/intent', auth, requireTechnician, handleCreateIntent);
+router.post('/intent', auth, requirePaymentAdmin, handleCreateIntent);
 
 // Backward-compat alias
-router.post('/create-intent', auth, requireTechnician, async (req, res) => {
+router.post('/create-intent', auth, requirePaymentAdmin, async (req, res) => {
   req.body = {
     ro_id: req.body?.ro_id || req.body?.roId,
     amount: req.body?.amount,
@@ -67,7 +67,7 @@ router.post('/create-intent', auth, requireTechnician, async (req, res) => {
   return handleCreateIntent(req, res);
 });
 
-router.post('/link/:roId', auth, requireTechnician, async (req, res) => {
+router.post('/link/:roId', auth, requirePaymentAdmin, async (req, res) => {
   try {
     await assertExternalEffectsAllowed(req.user.shop_id);
     const ro = await dbGet(

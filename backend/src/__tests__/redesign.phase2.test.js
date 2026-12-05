@@ -5,7 +5,17 @@ const test = require('node:test');
 const express = require('express');
 const jwt = require('jsonwebtoken');
 
+// One synthetic DB clock sample also supplies the issuer-shaped claims.
+const sessionNowUs = String(BigInt(Date.now()) * 1000n);
+const sessionIat = Number(BigInt(sessionNowUs) / 1000000n);
+const sessionClaims = () => ({ jti: require('node:crypto').randomUUID(),
+  iat: sessionIat, exp: sessionIat + 604800, issued_at_us: sessionNowUs });
+
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'phase-2-test-secret';
+
+// Synthetic current accounts are separate from signed claims, as in the real issuer.
+const accounts = ['shop-1', 'shop-2'].flatMap(shop_id => ['owner', 'admin', 'technician']
+  .map(role => ({ id: `${role}-${shop_id.slice(-1)}`, role, shop_id, customer_id: null, cutoff_us: null, now_us: sessionNowUs })));
 
 function installMock(resolvedPath, exportsValue) {
   require.cache[resolvedPath] = {
@@ -68,13 +78,27 @@ function inject(app, { method = 'GET', url, headers = {} }) {
 }
 
 function authHeader(shopId = 'shop-1', role = 'admin') {
-  const token = jwt.sign({ id: `${role}-1`, role, shop_id: shopId }, process.env.JWT_SECRET);
+  const token = jwt.sign({ id: `${role}-${shopId.slice(-1)}`, role, shop_id: shopId, ...sessionClaims() }, process.env.JWT_SECRET, { algorithm: 'HS256' });
   return { authorization: `Bearer ${token}` };
 }
 
 function buildApp(db) {
   clearRouteCache();
-  installMock(require.resolve('../db'), db);
+  installMock(require.resolve('../db'), {
+    ...db,
+    async dbGet(sql, params = []) {
+      if (/FROM users WHERE id = \$1/.test(sql)) return accounts.find(row => row.id === params[0]) || null;
+      if (/FROM revoked_tokens/.test(sql)) return null;
+      return db.dbGet(sql, params);
+    },
+    async dbAll(sql, params = []) {
+      if (sql === 'SELECT id::text AS id, is_internal_test_shop FROM shops WHERE id::text = $1') {
+        return ['shop-1', 'shop-2'].includes(params[0])
+          ? [{ id: params[0], is_internal_test_shop: false }] : [];
+      }
+      return db.dbAll(sql, params);
+    },
+  });
   const app = express();
   app.use('/api/search', require('../routes/search'));
   app.use('/api/dashboard', require('../routes/dashboard'));

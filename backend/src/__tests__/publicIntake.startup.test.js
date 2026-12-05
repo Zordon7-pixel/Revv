@@ -81,7 +81,7 @@ function inject(app, { method, url, headers = {}, body = Buffer.alloc(0), ip = '
     app.handle(req, res, reject);
   });
 }
-function routeApp() {
+function routeApp(actors) {
   const embeds = [];
   mockModule('../utils/discord', { sendDiscordEmbed: async embed => { embeds.push(embed); } });
   mockModule('../services/mailer', { sendMail: async () => null });
@@ -96,9 +96,9 @@ function routeApp() {
     app.use(`/api/${prefix}`, require(`../routes/${route}`));
   }
   let sequence = 1;
-  return { embeds, async request(method, url, body = {}, shop, role = 'owner') {
+  return { embeds, async request(method, url, body = {}, shop, role = 'owner', actorId = actors.get(`${shop}:${role}`)) {
     const headers = { 'content-type': 'application/json' };
-    if (shop) headers.authorization = `Bearer ${jwt.sign({ id: ORPHAN, shop_id: shop, role }, process.env.JWT_SECRET)}`;
+    if (shop) headers.authorization = `Bearer ${jwt.sign({ id: actorId, shop_id: shop, role, jti: randomUUID() }, process.env.JWT_SECRET, { expiresIn: '7d' })}`;
     const response = await inject(app, { method, url, headers, body: Buffer.from(JSON.stringify(body)), ip: `127.0.0.${sequence++}` });
     await new Promise(resolve => setImmediate(resolve));
     return response;
@@ -190,7 +190,16 @@ test('full initDb on guarded real PostgreSQL (no provider calls or skipped cases
         await pool.query(`INSERT INTO shops (id, name, logo_url, public_intake_slug, created_at)
           VALUES ($1, 'Synthetic oldest', '/uploads/a.png', $2, '2020-01-01'),
                  ($3, 'Synthetic selected', '/uploads/b.png', $4, '2021-01-01')`, [A, slugs[A], B, slugs[B]]);
-        const { request, embeds } = routeApp();
+        // Distinct persisted actors per role and tenant; ORPHAN remains absent.
+        const actors = new Map();
+        const passwordHash = require('bcryptjs').hashSync('synthetic-staff-password', 10);
+        for (const shop of [A, B]) for (const role of ['owner', 'staff']) {
+          const id = randomUUID(); actors.set(`${shop}:${role}`, id);
+          await pool.query(`INSERT INTO users (id, shop_id, name, email, password_hash, role)
+            VALUES ($1, $2, $3, $4, $5, $6)`, [id, shop, `Synthetic ${role}`, `${id}@example.test`, passwordHash, role]);
+        }
+        const { request, embeds } = routeApp(actors);
+        assert.equal((await request('GET', '/api/estimate-requests', {}, A, 'staff', ORPHAN)).status, 401);
         const body = { name: 'Synthetic Customer', phone: '2125550100', email: 'synthetic@example.test',
           year: '2020', make: 'Test', model: 'Fixture', damage_type: 'hail', service: 'Body work', shop_id: A };
         const photos = ['data:image/png;base64,iVBORw0KGgo='];

@@ -4,7 +4,20 @@ const test = require('node:test');
 const express = require('express');
 const jwt = require('jsonwebtoken');
 
+// One synthetic DB clock sample also supplies the issuer-shaped claims.
+const sessionNowUs = String(BigInt(Date.now()) * 1000n);
+const sessionIat = Number(BigInt(sessionNowUs) / 1000000n);
+const sessionClaims = () => ({ jti: require('node:crypto').randomUUID(),
+  iat: sessionIat, exp: sessionIat + 604800, issued_at_us: sessionNowUs });
+
 process.env.JWT_SECRET = 'synthetic-feedback-test-secret';
+
+// Synthetic current accounts are separate from signed claims, as in the real issuer.
+const accounts = [
+  { id: 'admin-shop-1', role: 'admin', shop_id: 'shop-1' },
+  { id: 'technician-shop-1', role: 'technician', shop_id: 'shop-1' },
+  { id: 'superadmin-global', role: 'superadmin', shop_id: null },
+].map(row => ({ ...row, customer_id: null, cutoff_us: null, now_us: sessionNowUs }));
 
 function installMock(resolvedPath, exportsValue) {
   require.cache[resolvedPath] = {
@@ -77,13 +90,20 @@ function inject(app, { method, url, headers = {}, body = Buffer.alloc(0) }) {
 }
 
 function authHeader({ role = 'admin', shop_id = 'shop-1' } = {}) {
-  const token = jwt.sign({ id: `${role}-1`, role, shop_id }, process.env.JWT_SECRET);
+  const token = jwt.sign({ id: `${role}-${shop_id || 'global'}`, role, shop_id, ...sessionClaims() }, process.env.JWT_SECRET, { algorithm: 'HS256' });
   return { authorization: `Bearer ${token}` };
 }
 
 function buildApp(db) {
   clearFeedbackCache();
-  installMock(require.resolve('../db'), db);
+  installMock(require.resolve('../db'), {
+    ...db,
+    async dbGet(sql, params = []) {
+      if (/FROM users WHERE id = \$1/.test(sql)) return accounts.find(row => row.id === params[0]) || null;
+      if (/FROM revoked_tokens/.test(sql)) return null;
+      return db.dbGet(sql, params);
+    },
+  });
   const app = express();
   app.use(express.json());
   app.use('/api/feedback', require('../routes/feedback'));
