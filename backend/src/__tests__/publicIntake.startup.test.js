@@ -215,7 +215,12 @@ test('full initDb on guarded real PostgreSQL (no provider calls or skipped cases
         }
         assert.equal(embeds.length, 0);
         assert.equal((await request('GET', '/api/public/shop/garbage')).status, 404);
-        assert.equal((await request('GET', `/api/public/shop/${ORPHAN}`)).status, 404);
+        // Profile reads fail closed at the policy gate before resolving an absent shop.
+        const missingPolicy = await request('GET', `/api/public/shop/${ORPHAN}`);
+        assert.equal(missingPolicy.status, 503);
+        assert.deepEqual(missingPolicy.json, { error: 'SHOP_POLICY_UNAVAILABLE', excluded: true });
+        for (const table of TABLES) assert.deepEqual(await rows(table), []);
+        assert.equal(embeds.length, 0);
         const beforeProfile = await request('GET', `/api/public/shop/${B}`);
         assert.equal(beforeProfile.status, 200);
         assert.equal(beforeProfile.json.shop.public_intake_slug, slugs[B]);

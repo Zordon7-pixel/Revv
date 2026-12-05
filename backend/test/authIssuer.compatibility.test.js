@@ -29,6 +29,7 @@ process.env.JWT_SECRET = secret;
 const passwordHash = bcrypt.hashSync(password, 10);
 const staffRoles = ['owner', 'admin', 'assistant', 'staff', 'employee', 'technician'];
 let accounts, shops, revoked, customers, effects, missingCustomerColumn, dbNowUs, sessionReadHook;
+let transactions, transactionFailure;
 const clockUs = () => dbNowUs ?? String(BigInt(Date.now()) * 1000n);
 function cutoffUs(value) {
   if (value == null) return null;
@@ -48,6 +49,60 @@ function account(role, overrides = {}) {
   return row;
 }
 const db = {
+  pool: {
+    async connect() {
+      const events = []; transactions.push(events);
+      let state = 'connected', lockedRow, value, pending, released = false;
+      return {
+        async query(sql, params = []) {
+          assert.equal(released, false);
+          const query = sql.replace(/\s+/g, ' ').trim();
+          if (query === 'BEGIN ISOLATION LEVEL READ COMMITTED') {
+            assert.equal(state, 'connected'); assert.deepEqual(params, []);
+            events.push('BEGIN'); state = 'begun';
+          } else if (query.startsWith('WITH locked AS MATERIALIZED')) {
+            assert.equal(state, 'begun');
+            assert.equal(query, 'WITH locked AS MATERIALIZED ( SELECT id, revoke_all_before FROM users WHERE id = $1 AND shop_id IS NOT DISTINCT FROM $2 FOR UPDATE ) SELECT to_char( GREATEST(locked.revoke_all_before::timestamptz, clock_timestamp()) AT TIME ZONE \'UTC\', \'YYYY-MM-DD"T"HH24:MI:SS.US"Z"\') AS value FROM locked');
+            assert.equal(params.length, 2);
+            const row = accounts.get(params[0]);
+            lockedRow = row && row.shop_id === params[1] ? row : null;
+            events.push('LOCK'); state = 'locked';
+            if (!lockedRow) return { rows: [], rowCount: 0 };
+            const now = BigInt(clockUs()), previous = cutoffUs(lockedRow.revoke_all_before);
+            const cutoff = previous !== null && BigInt(previous) > now ? BigInt(previous) : now;
+            value = new Date(Number(cutoff / 1000n)).toISOString()
+              .replace(/\.\d{3}Z$/, `.${String(cutoff % 1000000n).padStart(6, '0')}Z`);
+            return { rows: [{ value }], rowCount: 1 };
+          } else if (query.startsWith('UPDATE users SET revoke_all_before')) {
+            assert.equal(state, 'locked'); assert.ok(lockedRow);
+            assert.equal(query, 'UPDATE users SET revoke_all_before = $1 WHERE id = $2 AND shop_id IS NOT DISTINCT FROM $3');
+            assert.deepEqual(params, [value, lockedRow.id, lockedRow.shop_id]);
+            assert.match(params[0], /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
+            events.push('UPDATE');
+            if (transactionFailure === 'UPDATE') throw Error('Synthetic update failure');
+            // Model the parameter assigned to the destination, visible only at commit.
+            pending = params[0]; state = 'updated';
+            return { rows: [], rowCount: 1 };
+          } else if (query === 'COMMIT') {
+            assert.equal(state, lockedRow ? 'updated' : 'locked'); assert.deepEqual(params, []);
+            events.push('COMMIT');
+            if (transactionFailure === 'COMMIT') throw Error('Synthetic commit failure');
+            if (lockedRow) lockedRow.revoke_all_before = pending;
+            state = 'finished';
+          } else if (query === 'ROLLBACK') {
+            assert.notEqual(state, 'finished'); assert.deepEqual(params, []);
+            events.push('ROLLBACK'); pending = undefined; state = 'finished';
+          } else throw Error(`Unexpected synthetic transaction query: ${sql}`);
+          return { rows: [], rowCount: 0 };
+        },
+        release(discard) {
+          assert.equal(released, false); assert.equal(state, 'finished');
+          assert.equal(discard, undefined);
+          released = true; events.push('RELEASE');
+        },
+      };
+    },
+  },
   async dbAll(sql, params = []) {
     assert.equal(sql, 'SELECT id::text AS id, is_internal_test_shop FROM shops WHERE id::text = $1');
     const row = shops.get(params[0]);
@@ -82,12 +137,6 @@ const db = {
       const [id, shop_id, name, email, password_hash, role] = params;
       accounts.set(id, { id, shop_id, name, email, password_hash, role, customer_id: null, revoke_all_before: null });
     } else if (/INSERT INTO revoked_tokens/.test(sql)) revoked.add(params[1]);
-    else if (/UPDATE users SET revoke_all_before/.test(sql)) {
-      assert.match(sql, /GREATEST\(locked\.revoke_all_before::timestamptz, clock_timestamp\(\)\)/);
-      const row = accounts.get(params[0]);
-      const cutoff = BigInt(clockUs()) > BigInt(cutoffUs(row.revoke_all_before) || 0) ? clockUs() : cutoffUs(row.revoke_all_before);
-      row.revoke_all_before = new Date(Number(BigInt(cutoff) / 1000n)).toISOString().replace(/\.\d{3}Z$/, `.${String(BigInt(cutoff) % 1000000n).padStart(6, '0')}Z`);
-    }
     else if (/INSERT INTO audit_log/.test(sql)) effects.audit++;
     else throw Error(`Unexpected synthetic dbRun: ${sql}`);
     return { rowCount: 1 };
@@ -151,6 +200,7 @@ beforeEach(() => {
   accounts = new Map(); revoked = new Set(); customers = new Map();
   shops = new Map([['synthetic-shop', { id: 'synthetic-shop', name: 'Synthetic shop', is_internal_test_shop: false }]]);
   effects = { mail: 0, discord: 0, audit: 0 }; missingCustomerColumn = false; dbNowUs = null; sessionReadHook = null;
+  transactions = []; transactionFailure = null;
 });
 for (const role of [...staffRoles, 'superadmin']) {
   test(`real bcrypt login for ${role} produces an accepted mounted session`, async () => {
@@ -298,6 +348,7 @@ test('microsecond before/equal/after cutoff uses actual mounted login and logout
   const equal = await login(row);
   assert.equal((await request('POST', '/api/auth/logout-all', {}, before)).status, 200);
   assert.equal(cutoffUs(row.revoke_all_before), dbNowUs);
+  assert.deepEqual(transactions, [['BEGIN', 'LOCK', 'UPDATE', 'COMMIT', 'RELEASE']]);
   dbNowUs = String(base + 100003n);
   const after = await login(row);
   assert.equal(jwt.decode(before).iat, jwt.decode(after).iat);
@@ -311,6 +362,27 @@ test('microsecond before/equal/after cutoff uses actual mounted login and logout
   assert.equal((await session(after)).status, 401);
   assert.equal((await session(next)).status, 401);
 });
+for (const failure of ['UPDATE', 'COMMIT']) {
+  test(`logout-all ${failure} failure rolls back without revoking the mounted session`, async t => {
+    const base = microClock(t), row = account('owner');
+    row.revoke_all_before = new Date(Number(base / 1000n)).toISOString().replace('.000Z', '.100000Z');
+    const token = await login(row), before = row.revoke_all_before;
+    dbNowUs = String(base + 100002n); transactionFailure = failure;
+    const result = await request('POST', '/api/auth/logout-all', {}, token);
+    assert.equal(result.status, 500);
+    assert.deepEqual(result.body, { error: 'Logout failed' });
+    assert.deepEqual(transactions, [[...['BEGIN', 'LOCK', 'UPDATE'],
+      ...(failure === 'COMMIT' ? ['COMMIT'] : []), 'ROLLBACK', 'RELEASE']]);
+    assert.equal(row.revoke_all_before, before);
+    assert.equal((await session(token)).status, 200);
+    assert.deepEqual(effects, { mail: 0, discord: 0, audit: 0 });
+    transactionFailure = null;
+    assert.equal((await request('POST', '/api/auth/logout-all', {}, token)).status, 200);
+    assert.deepEqual(transactions[1], ['BEGIN', 'LOCK', 'UPDATE', 'COMMIT', 'RELEASE']);
+    assert.equal(cutoffUs(row.revoke_all_before), dbNowUs);
+    assert.equal((await session(token)).status, 401);
+  });
+}
 test('equal clock retries real samples boundedly and never manufactures future issuance', async t => {
   const base = microClock(t), row = account('owner');
   row.revoke_all_before = new Date(Number(base / 1000n)).toISOString().replace('.000Z', '.100001Z');
