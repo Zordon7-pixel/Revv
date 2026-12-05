@@ -3,7 +3,7 @@ const bcrypt   = require('bcryptjs');
 const crypto   = require('crypto');
 const rateLimit = require('express-rate-limit');
 const { v4: uuidv4 } = require('uuid');
-const { dbGet, dbRun } = require('../db');
+const { pool, dbGet, dbRun } = require('../db');
 const auth     = require('../middleware/auth');
 const { newPublicIntakeSlug } = require('../services/publicShop');
 const { sendMail } = require('../services/mailer');
@@ -237,19 +237,36 @@ router.post('/logout', auth, async (req, res) => {
 });
 
 router.post('/logout-all', auth, async (req, res) => {
+  let client, discard;
   try {
+    client = await pool.connect();
+    await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     // Materialize the row lock before sampling the DB clock. Overlapping logout-all
     // requests use the latest locked cutoff, and a delayed writer cannot lower it.
-    // UTC text preserves all six fractional digits in the existing TEXT column.
-    await dbRun(`WITH locked AS MATERIALIZED (
-      SELECT id, revoke_all_before FROM users WHERE id = $1 FOR UPDATE
-    ) UPDATE users SET revoke_all_before = to_char(
+    // Keep that lock through the parameterized write: a bare to_char expression
+    // has type TEXT and cannot be assigned directly to a TIMESTAMPTZ column.
+    const { rows: [cutoff] } = await client.query(`WITH locked AS MATERIALIZED (
+      SELECT id, revoke_all_before FROM users
+      WHERE id = $1 AND shop_id IS NOT DISTINCT FROM $2 FOR UPDATE
+    ) SELECT to_char(
       GREATEST(locked.revoke_all_before::timestamptz, clock_timestamp()) AT TIME ZONE 'UTC',
-      'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') FROM locked WHERE users.id = locked.id`, [req.user.id]);
+      'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS value FROM locked`, [req.user.id, req.user.shop_id]);
+    if (cutoff) {
+      // The destination infers TEXT or TIMESTAMPTZ; the string retains all six
+      // fractional digits. NULL-shop accounts retain account-recovery access.
+      const result = await client.query(`UPDATE users SET revoke_all_before = $1
+        WHERE id = $2 AND shop_id IS NOT DISTINCT FROM $3`, [cutoff.value, req.user.id, req.user.shop_id]);
+      if (result.rowCount !== 1) throw Error('Account changed');
+    }
+    await client.query('COMMIT');
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+    if (client) {
+      try { await client.query('ROLLBACK'); }
+      catch (rollbackError) { discard = rollbackError; }
+    }
+    res.status(500).json({ error: 'Logout failed' });
+  } finally { client?.release(discard); }
 });
 
 module.exports = router;

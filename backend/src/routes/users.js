@@ -243,9 +243,15 @@ router.put('/:id', auth, requireAdmin, disallowAssistant, async (req, res) => {
       if (revoke) {
         // Same DB-clock/monotonic microsecond contract as auth/logout-all. Both
         // rows are already locked; credentials, role and cutoff commit together.
-        fields.push(`revoke_all_before = to_char(
+        // to_char returns TEXT, which cannot be assigned as an expression to a
+        // TIMESTAMPTZ column. Bind its exact string so the destination supplies
+        // the parameter type in either supported schema; never round via Date.
+        const { rows: [cutoff] } = await client.query(`SELECT to_char(
           GREATEST(revoke_all_before::timestamptz, clock_timestamp()) AT TIME ZONE 'UTC',
-          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`);
+          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS value
+          FROM users WHERE id = $1 AND shop_id = $2`, [target.id, req.user.shop_id]);
+        if (!cutoff) throw new AccountError(409, 'Account changed');
+        set('revoke_all_before', cutoff.value);
       }
       if (fields.length) {
         vals.push(target.id, req.user.shop_id);

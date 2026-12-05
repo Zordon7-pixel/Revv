@@ -190,6 +190,33 @@ for (const mode of modes) test(`A1 independent HTTP applications: ${mode.name}`,
       } finally { await h.pool.query('DELETE FROM fail_mutation WHERE user_id=$1', [target.id]); }
     });
 
+    await t.test('logout-all preserves atomic rollback and exact cutoffs for shop and NULL-shop accounts', async () => {
+      for (const membership of [shop, null]) {
+        const target = await h.user('employee', membership), token = await h.login(left, target);
+        const before = await h.snapshot(target.id), count = await h.writes(target.id);
+        await h.pool.query('INSERT INTO fail_mutation VALUES ($1)', [target.id]);
+        try {
+          const response = await h.request(right, 'POST', '/api/auth/logout-all', {}, token);
+          assert.equal(response.status, 500, 'Deferred commit failure cannot report logout success');
+          assert.deepEqual(response.body, { error: 'Logout failed' });
+          await h.unchanged(target, before, count);
+          assert.equal((await h.request(left, 'GET', '/api/auth/me', undefined, token)).status, 200);
+        } finally { await h.pool.query('DELETE FROM fail_mutation WHERE user_id=$1', [target.id]); }
+        let currentToken = token, floor = 0n;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          assert.equal((await h.request(right, 'POST', '/api/auth/logout-all', {}, currentToken)).status, 200);
+          assert.equal(await h.writes(target.id), count + attempt, 'One committed cutoff per logout');
+          floor = await monotonic(target.id, floor);
+          for (const worker of h.workers) {
+            assert.equal((await h.request(worker, 'GET', '/api/auth/me', undefined, currentToken)).status, 401);
+          }
+          currentToken = await h.login(left, target);
+          assert.ok(BigInt(h.claims(currentToken).issued_at_us) > floor);
+          assert.equal((await h.request(right, 'GET', '/api/auth/me', undefined, currentToken)).status, 200);
+        }
+      }
+    });
+
     await t.test('two-process ordered owner attack preserves last owner, original credentials and zero writes', async () => {
       // Shop B has exactly one owner; no extra legacy owners were seeded there.
       const owner = b.owner;

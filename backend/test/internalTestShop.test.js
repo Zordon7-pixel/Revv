@@ -23,13 +23,63 @@ function load(file, mocks, env = {}) {
 }
 
 function routeHarness(file) {
-  const routes = [], writes = [], events = [], claims = [];
+  const routes = [], writes = [], events = [], claims = [], transactions = [], releases = [];
+  const userId = '00000000-0000-4000-8000-000000000001';
+  const users = new Map([[userId, { id: userId, shop_id: 'synthetic-shop', role: 'owner',
+    name: 'Owner', email: 'owner@example.invalid', customer_id: null, cutoff_us: null }]]);
   const router = { use() {} };
   for (const method of ['get', 'post', 'put', 'patch', 'delete']) {
     router[method] = (url, ...handlers) => routes.push({ method, url, handlers });
   }
   const next = (_req, _res, next) => next();
   const multer = () => ({ single: () => next }); multer.diskStorage = () => ({});
+  const db = {
+    dbGet: async (sql, params) => {
+      if (/WHERE (LOWER\(email\)|email) =/.test(sql)) return null;
+      if (sql.includes('AS now_us')) {
+        // Execute the real issuer against the row persisted by registration,
+        // with a deterministic microsecond clock and no application DB import.
+        const row = users.get(params[0]);
+        return row ? { ...row, now_us: '1700000000123456' } : null;
+      }
+      return { id: userId, name: 'Shop' };
+    },
+    dbAll: async () => [],
+    dbRun: async (sql, params) => {
+      writes.push({ sql, params });
+      if (sql.startsWith('INSERT INTO users')) {
+        const [id, shop_id, name, email, password_hash, role] = params;
+        users.set(id, { id, shop_id, name, email, password_hash, role, customer_id: null, cutoff_us: null });
+      }
+      return { rowCount: 1 };
+    },
+    pool: { async connect() {
+      let active = false, staged = [];
+      return { async query(sql, params) {
+        if (sql === 'BEGIN ISOLATION LEVEL READ COMMITTED') {
+          assert.equal(active, false); active = true; transactions.push(sql); return { rows: [] };
+        }
+        assert.equal(active, true, 'Account queries use the transaction client');
+        if (sql === 'COMMIT' || sql === 'ROLLBACK') {
+          if (sql === 'COMMIT') writes.push(...staged);
+          staged = []; active = false; transactions.push(sql); return { rows: [] };
+        }
+        if (/FROM users WHERE id = \$1 AND shop_id = \$2 FOR UPDATE/.test(sql)) {
+          const row = users.get(params[0]);
+          return { rows: row?.shop_id === params[1] ? [{ ...row }] : [] };
+        }
+        // This fixture exercises a recognized, display-only name update. Reject
+        // unexpected SQL instead of making an unsupported patch appear successful.
+        assert.match(sql, /^UPDATE users SET name = \$1\s+WHERE id = \$2 AND shop_id = \$3\s+RETURNING /);
+        const row = users.get(params[1]);
+        assert.equal(row?.shop_id, params[2]);
+        staged.push({ sql, params });
+        return { rowCount: 1, rows: [{ ...row, name: params[0] }] };
+      }, release(discard) {
+        assert.equal(active, false, 'Transaction finished before release'); releases.push(discard);
+      } };
+    } },
+  };
   const mocks = {
     express: { Router: () => router }, 'express-rate-limit': () => next,
     bcryptjs: { hashSync: () => 'synthetic-hash-only' },
@@ -43,18 +93,19 @@ function routeHarness(file) {
     '../services/mailer': { sendMail: () => assert.fail('No email allowed') },
     '../utils/discord': { sendDiscordEmbed: () => events.push('registration-webhook-mock') },
     '../services/sms': { getTwilioConfigForShop: async () => null, isConfiguredForShop: async () => false },
-    '../db': {
-      dbGet: async sql => /WHERE (LOWER\(email\)|email) =/.test(sql) ? null : { id: 'synthetic-user', name: 'Shop' },
-      dbAll: async () => [],
-      dbRun: async (sql, params) => { writes.push({ sql, params }); return { rowCount: 1 }; },
-    },
+    '../db': db,
   };
+  const sessionAuth = load('middleware/auth.js', {
+    jsonwebtoken: mocks.jsonwebtoken, crypto, '../db': db,
+  });
+  mocks['../middleware/auth'].issueSessionToken = sessionAuth.issueSessionToken;
+  mocks['../middleware/auth'].normalizeRole = sessionAuth.normalizeRole;
   load(file, mocks);
   async function invoke(method, url, body, role = 'owner') {
     const route = routes.find(r => r.method === method && r.url === url);
     assert.ok(route, `${method} ${url}`);
-    const req = { body, params: { id: 'synthetic-user' },
-      user: role ? { id: 'synthetic-user', role, shop_id: 'synthetic-shop' } : null };
+    const req = { body, params: { id: userId },
+      user: role ? { id: userId, role, shop_id: 'synthetic-shop' } : null };
     const res = { statusCode: 200, status(code) { this.statusCode = code; return this; },
       json(body) { this.body = body; return this; } };
     const pending = []; let index = 0;
@@ -66,7 +117,7 @@ function routeHarness(file) {
     for (let i = 0; i < pending.length; i++) await pending[i];
     return res;
   }
-  return { invoke, writes, events, claims };
+  return { invoke, writes, events, claims, userId, transactions, releases };
 }
 
 const forged = { is_internal_test_shop: true, is_test: true, is_test_shop: true,
@@ -87,6 +138,9 @@ for (const designation of [undefined, false, true, 'true', 'false', 1, null, {},
     assert.equal(h.writes[1].params.at(-1), 'owner');
     assert.equal(result.body.user.role, 'owner');
     assert.equal(h.claims[0].role, 'owner');
+    assert.equal(h.claims[0].id, h.writes[1].params[0], 'Issuer uses the persisted new user');
+    assert.equal(h.claims[0].shop_id, h.writes[0].params[0]);
+    assert.equal(h.claims[0].issued_at_us, '1700000000123456');
     assert.equal(Object.hasOwn(h.claims[0], 'is_internal_test_shop'), false);
     assert.equal(Object.hasOwn(result.body, 'password'), false);
     assert.deepEqual(h.events, ['registration-webhook-mock'], 'ordinary registration behavior retained; no live send');
@@ -116,14 +170,25 @@ for (const [file, method, url, ordinary] of updateRoutes) {
     assert.equal(result.statusCode, 200);
     assert.equal(h.writes.length, 1);
     assert.doesNotMatch(h.writes[0].sql, /is_internal_test_shop|is_test|test_shop|exclusions/);
-    assert.equal(h.writes[0].params.at(-1), url === '/me' || url === '/:id' ? 'synthetic-user' : 'synthetic-shop');
+    assert.equal(h.writes[0].params.at(-1), url === '/me' ? h.userId : 'synthetic-shop');
+    if (url === '/:id') {
+      assert.equal(h.writes[0].params.at(-2), h.userId, 'Tenant-scoped UUID target');
+      assert.equal(result.body.name, ordinary.name);
+      assert.deepEqual(h.transactions, ['BEGIN ISOLATION LEVEL READ COMMITTED', 'COMMIT']);
+      assert.deepEqual(h.releases, [undefined]);
+    }
     assert.deepEqual(h.events, []);
   });
 }
 for (const [file, method, url] of updateRoutes.slice(1)) {
   test(`${file} ${url}: designation-only update performs no write`, async () => {
     const h = routeHarness(file);
-    assert.equal((await h.invoke(method, url, forged)).statusCode, 400);
+    const result = await h.invoke(method, url, forged);
+    assert.equal(result.statusCode, 400);
+    if (url === '/:id') {
+      assert.equal(result.body.error, 'No valid fields to update');
+      assert.deepEqual(h.transactions, [], 'Unsupported fields fail before acquiring a client');
+    }
     assert.deepEqual(h.writes, []);
   });
 }
