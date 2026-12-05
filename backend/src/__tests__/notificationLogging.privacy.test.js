@@ -25,7 +25,7 @@ async function harness(run) {
   const consoleMethods = Object.keys(console).filter(k => typeof console[k] === 'function' && k !== 'Console');
   const originals = consoleMethods.map(k => console[k]);
   const logs = [];
-  const state = { fetchCalls: [], authCalls: [], sends: [], dbCalls: [], optedOut: false, shop: null };
+  const state = { fetchCalls: [], authCalls: [], sends: [], dbCalls: [], optedOut: false, shop: null, policyFlag: false, missingPolicy: false, policyCalls: [] };
   state.fetch = async () => { throw new Error('Unexpected fetch'); };
   state.send = async () => ({ sid });
   state.smtpTransports = [];
@@ -42,6 +42,11 @@ async function harness(run) {
     global.fetch = async (...args) => { state.fetchCalls.push(args); return state.fetch(...args); };
     require.cache[paths[2]] = { id: paths[2], filename: paths[2], loaded: true, exports: {
       dbAll: async (sql, params) => {
+        if (sql.includes('is_internal_test_shop')) {
+          assert.deepEqual(params, [privateValues.shop]);
+          state.policyCalls.push({ sql, params });
+          return state.missingPolicy ? [] : [{ id: privateValues.shop, is_internal_test_shop: state.policyFlag }];
+        }
         state.dbCalls.push({ sql, params });
         assert.match(sql, /FROM customers WHERE shop_id = \$1/);
         assert.deepEqual(params, [privateValues.shop, privateValues.phone.slice(1)]);
@@ -79,7 +84,7 @@ function configureMail() {
   process.env.RESEND_FROM = privateValues.fromEmail;
   return require('../services/mailer').sendMail;
 }
-const mailArgs = [privateValues.email, privateValues.subject, privateValues.body];
+const mailArgs = [privateValues.email, privateValues.subject, privateValues.body, privateValues.shop];
 const config = { accountSid: privateValues.token, authToken: privateValues.token,
   phoneNumber: privateValues.fromPhone, plan: 'pro', _source: sensitive };
 const smsOptions = { shopId: privateValues.shop, twilioConfig: config };
@@ -242,4 +247,29 @@ test('SMS DB/environment configuration logs no identity/auth values and preserve
   assert.equal((await getTwilioConfigForShop(privateValues.shop)).apiSecret, privateValues.token);
   delete s.shop.twilio_api_key;
   assert.equal((await getTwilioConfigForShop(privateValues.shop)).authToken, privateValues.token);
+}));
+
+test('notification policy denial never calls providers or logs private values', () => harness(async (s, logs) => {
+  const sendMail = configureMail();
+  const { sendEmail } = require('../services/email');
+  const { sendSMS } = require('../services/sms');
+  for (const reason of ['INTERNAL_TEST_SHOP', 'SHOP_POLICY_UNAVAILABLE']) {
+    s.policyFlag = reason === 'INTERNAL_TEST_SHOP';
+    s.missingPolicy = reason === 'SHOP_POLICY_UNAVAILABLE';
+    assert.deepEqual(await sendEmail(...mailArgs),
+      { ok: false, suppressed: true, provider_attempted: false, reason });
+    await assert.rejects(sendMail(...mailArgs), error => error.reason === reason
+      && error.suppressed === true && error.provider_attempted === false);
+    assert.deepEqual(await sendSMS(privateValues.phone, privateValues.body, smsOptions),
+      { ok: false, reason, body: privateValues.body + footer, provider_attempted: false });
+  }
+  assert.equal(s.policyCalls.length, 6);
+  assert.deepEqual(s.dbCalls, []);
+  assert.deepEqual(s.smtpTransports, []);
+  assert.deepEqual(s.smtpSends, []);
+  assert.deepEqual(s.fetchCalls, []);
+  assert.deepEqual(s.authCalls, []);
+  assert.deepEqual(s.sends, []);
+  assert.ok(logs.some(row => row.includes('INTERNAL_TEST_SHOP')));
+  assert.ok(logs.some(row => row.includes('SHOP_POLICY_UNAVAILABLE')));
 }));

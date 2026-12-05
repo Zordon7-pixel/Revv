@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 
 const calls = [];
+let policyRows = [{ id: '00000000-0000-0000-0000-000000000002', is_internal_test_shop: false }];
 
 function mockModule(relativePath, exports) {
   const resolved = require.resolve(relativePath);
@@ -36,6 +37,10 @@ mockModule('../db', {
     return null;
   },
   dbAll: async (sql, params) => {
+    if (sql.includes('is_internal_test_shop')) {
+      assert.deepEqual(params, ['00000000-0000-0000-0000-000000000002']);
+      return policyRows;
+    }
     calls.push({ method: 'dbAll', sql, params });
     return [];
   },
@@ -138,4 +143,23 @@ test('GET /dashboard/owner-kpis casts legacy timestamps and avoids uuid-vs-text 
   const ownerKpiSql = calls.map((call) => call.sql).join('\n');
   const rawCreatedAtComparisons = ownerKpiSql.match(/\bl\.created_at\s*(?:[<>]=?|=)/g) || [];
   assert.deepEqual(rawCreatedAtComparisons, [], 'Expected every owner-kpis l.created_at comparison to cast through timestamptz');
+});
+
+test('dashboard policy refuses flagged and missing shops before aggregate reads', async () => {
+  const ordinary = policyRows;
+  try {
+    for (const [rows, status, reason] of [
+      [[{ ...ordinary[0], is_internal_test_shop: true }], 409, 'INTERNAL_TEST_SHOP'],
+      [[], 503, 'SHOP_POLICY_UNAVAILABLE'],
+    ]) {
+      policyRows = rows;
+      for (const path of ['/weekly', '/owner-kpis']) {
+        calls.length = 0;
+        const res = await runRoute(path);
+        assert.equal(res.statusCode, status);
+        assert.deepEqual(res.body, { error: reason, excluded: true });
+        assert.deepEqual(calls, []);
+      }
+    }
+  } finally { policyRows = ordinary; }
 });

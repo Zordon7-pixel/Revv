@@ -175,14 +175,41 @@ test('real email service runs through offline JSON transport with no recipient/b
     const offline = createTransport({ jsonTransport: true, disableFileAccess: true, disableUrlAccess: true });
     return { sendMail: async message => { const result = await offline.sendMail(message); captured.push(result); return result; } };
   });
+  const dbPath = require.resolve('../src/db');
+  const emailPath = require.resolve('../src/services/email');
+  const cachedDb = require.cache[dbPath], cachedEmail = require.cache[emailPath];
+  let policyRows = [{ id: 'ordinary-shop', is_internal_test_shop: false }];
+  require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: {
+    dbAll: async (sql, params) => {
+      assert.match(sql, /SELECT id::text AS id, is_internal_test_shop FROM shops/);
+      assert.deepEqual(params, ['ordinary-shop']);
+      return policyRows;
+    },
+  } };
+  delete require.cache[emailPath];
+  t.after(() => {
+    if (cachedDb) require.cache[dbPath] = cachedDb; else delete require.cache[dbPath];
+    if (cachedEmail) require.cache[emailPath] = cachedEmail; else delete require.cache[emailPath];
+  });
   const { sendEmail } = require('../src/services/email');
-  assert.deepEqual(await sendEmail('recipient@example.test', 'Fixture subject', '<p>Private fixture</p>'), { ok: true });
+  assert.deepEqual(await sendEmail('recipient@example.test', 'Fixture subject', '<p>Private fixture</p>', 'ordinary-shop'), { ok: true });
   assert.equal(captured.length, 1);
   assert.deepEqual(captured[0].envelope.to, ['recipient@example.test']);
   const message = JSON.parse(captured[0].message);
   assert.equal(message.html, '<p>Private fixture</p>');
   assert.equal(message.subject, 'Fixture subject');
   assert.deepEqual(logs, []);
+  for (const [rows, reason] of [
+    [[{ id: 'ordinary-shop', is_internal_test_shop: true }], 'INTERNAL_TEST_SHOP'],
+    [[], 'SHOP_POLICY_UNAVAILABLE'],
+  ]) {
+    policyRows = rows;
+    assert.deepEqual(await sendEmail('recipient@example.test', 'Fixture subject', '<p>Private fixture</p>', 'ordinary-shop'),
+      { ok: false, suppressed: true, provider_attempted: false, reason });
+    assert.equal(captured.length, 1, 'Denied policy cannot reach even the offline transport');
+  }
+  assert.deepEqual(logs, [['[EMAIL] Suppressed:', 'INTERNAL_TEST_SHOP'],
+    ['[EMAIL] Suppressed:', 'SHOP_POLICY_UNAVAILABLE']]);
 });
 
 test('Twilio CommonJS signature helpers verify bounded synthetic data without a provider call', () => {

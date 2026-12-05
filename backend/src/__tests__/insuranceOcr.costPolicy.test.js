@@ -34,10 +34,11 @@ async function scannedPdf(pages) {
 }
 
 function fixture({ enabled = true, policyFailure, quota = false, responses = [good], pdfText,
-  renderFailure = false, shortRender = false, configured = true } = {}) {
+  renderFailure = false, shortRender = false, configured = true, shopFlag = false, missingShopPolicy = false } = {}) {
   const calls = [], admissions = [], renders = [], statements = [], originals = [], storage = new Map();
   const client = { release() {}, query: async (sql, args) => {
     statements.push(sql);
+    if (sql.includes('is_internal_test_shop')) return { rows: await db.dbAll(sql, args) };
     if (policyFailure) throw new Error('Synthetic database failure');
     if (sql.startsWith('SELECT id::text')) {
       admissions.push(args[0]);
@@ -48,8 +49,14 @@ function fixture({ enabled = true, policyFailure, quota = false, responses = [go
     if (sql.startsWith('INSERT')) return { rowCount: 1, rows: [{ identity_type: 'text', window_started_at: args[1], admission_count: args[2] }] };
     return { rows: [] };
   } };
-  const db = { pool: { connect: async () => client }, dbGet: async () => null };
-  const policy = load('services/estimateAiPolicy.js', { '../db': db });
+  const db = { pool: { connect: async () => client }, dbGet: async () => null,
+    dbAll: async (sql, args) => {
+      assert.match(sql, /SELECT id::text AS id, is_internal_test_shop FROM shops/);
+      assert.deepEqual(args, ['persisted-shop']);
+      return missingShopPolicy ? [] : [{ id: args[0], is_internal_test_shop: shopFlag }];
+    } };
+  const shopPolicy = load('services/shopPolicy.js', { '../db': db });
+  const policy = load('services/estimateAiPolicy.js', { '../db': db, './shopPolicy': shopPolicy });
   const shared = load('services/openai.js', { openai: class {
     chat = { completions: { create: async (payload, options) => {
       calls.push({ payload, options });
@@ -126,7 +133,7 @@ function fixture({ enabled = true, policyFailure, quota = false, responses = [go
     assert.ok(calls.length - before <= 2);
     return response;
   }
-  return { upload, calls, admissions, renders, statements, originals };
+  return { upload, calls, admissions, renders, statements, originals, admit: policy.admitEstimateAi };
 }
 
 for (const [name, options, reason] of [
@@ -342,4 +349,22 @@ test('oversized visual retry does not render or spend the second attempt', async
   assert.equal(f.calls.length, 1);
   assert.deepEqual(f.renders, []);
   assert.equal(r.body.parsed.ai_fallback_reason, 'ai_estimate_input_limit');
+});
+
+test('OCR real shop policy refuses flagged and missing shops before AI admission', async () => {
+  for (const [options, reason] of [[{ shopFlag: true }, 'INTERNAL_TEST_SHOP'],
+    [{ missingShopPolicy: true }, 'SHOP_POLICY_UNAVAILABLE']]) {
+    const f = fixture(options);
+    assert.deepEqual(await f.admit('persisted-shop'), {
+      status: reason === 'INTERNAL_TEST_SHOP' ? 'excluded' : 'unavailable', reason, excluded: true,
+    });
+    const r = await f.upload([image()], { estimate_ai_enabled: 'true', shop_id: 'forged-shop' });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.parsed.ai_fallback_reason, 'ai_estimate_unavailable');
+    assert.equal(r.body.needs_review, true);
+    assert.deepEqual(r.body.parsed.line_items, []);
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.admissions, []);
+    assert.deepEqual(f.statements, []);
+  }
 });

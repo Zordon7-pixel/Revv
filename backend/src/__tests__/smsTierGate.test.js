@@ -12,6 +12,7 @@ const { smsEntitled } = require('../services/sms');
 
 const SHOP_BASE = {
   id: 'shop-1',
+  is_internal_test_shop: false,
   name: 'Tier Gate Collision',
   twilio_account_sid: 'AC123',
   twilio_auth_token: 'token',
@@ -124,6 +125,10 @@ function loadSmsWithMocks(shopPatch) {
     loaded: true,
     exports: {
       dbAll: async (sql, params) => {
+        if (sql.includes('is_internal_test_shop')) {
+          assert.deepEqual(params, [SHOP_BASE.id]);
+          return shop.missingPolicy ? [] : [{ id: shop.id, is_internal_test_shop: shop.is_internal_test_shop }];
+        }
         assert.match(sql, /FROM customers WHERE shop_id = \$1/);
         assert.deepEqual(params, [SHOP_BASE.id, CUSTOMER_PHONE.slice(1)]);
         return [{ sms_consent: true, sms_consent_at: '2026-10-01T12:00:00Z',
@@ -176,3 +181,16 @@ function makeMockDb() {
     },
   };
 }
+
+test('SMS policy refuses flagged and missing shops before Twilio', async () => {
+  for (const [patch, reason] of [[{ is_internal_test_shop: true }, 'INTERNAL_TEST_SHOP'],
+    [{ missingPolicy: true }, 'SHOP_POLICY_UNAVAILABLE']]) {
+    const { sendSMS, calls } = loadSmsWithMocks({ plan: 'pro', ...patch });
+    const result = await sendSMS(CUSTOMER_PHONE, 'Hello', { shopId: SHOP_BASE.id });
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, reason);
+    assert.equal(result.provider_attempted, false);
+    assert.equal(calls.twilio, 0);
+    assert.equal(calls.messagesCreate, 0);
+  }
+});

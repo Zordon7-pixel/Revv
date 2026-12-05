@@ -270,6 +270,11 @@ test('sendSMS returns opted_out without calling Twilio for an opted-out number',
       filename: dbPath,
       loaded: true,
       exports: {
+        dbAll: async (sql, params) => {
+          assert.match(sql, /SELECT id::text AS id, is_internal_test_shop FROM shops/);
+          assert.deepEqual(params, [SHOP.id]);
+          return [{ id: SHOP.id, is_internal_test_shop: false }];
+        },
         dbGet: async (sql) => {
           if (/FROM sms_opt_outs/.test(sql)) return { exists: 1 };
           return null;
@@ -572,7 +577,7 @@ for (const [label, options, request, env] of [
   });
 }
 
-function loadProvisioning(calls) {
+function loadProvisioning(calls, policyRows = [{ id: SHOP.id, is_internal_test_shop: false }]) {
   const filename = require.resolve('../services/smsProvisioning');
   const module = { exports: {} };
   const services = () => ({ phoneNumbers: { create: async data => { calls.push(['attach', data]); } } });
@@ -580,8 +585,22 @@ function loadProvisioning(calls) {
   const client = { messaging: { v1: { services } },
     availablePhoneNumbers: () => ({ local: { list: async () => [{ phoneNumber: SHOP.twilio_phone_number }] } }),
     incomingPhoneNumbers: { create: async data => { calls.push(['number', data]); return { phoneNumber: data.phoneNumber, sid: 'PN_fixture' }; } } };
+  const policyModule = { exports: {} };
+  const policyFilename = require.resolve('../services/shopPolicy');
+  const db = { dbGet: async () => ({ id: SHOP.id, name: 'Fixture' }), dbRun: async () => {},
+    dbAll: async (sql, params) => {
+      assert.match(sql, /SELECT id::text AS id, is_internal_test_shop FROM shops/);
+      assert.deepEqual(params, [SHOP.id]);
+      return policyRows;
+    } };
+  vm.runInThisContext(`(function(require,module,exports){${fs.readFileSync(policyFilename, 'utf8')}\n})`,
+    { filename: policyFilename })(name => {
+    assert.equal(name, '../db');
+    return db;
+  }, policyModule, policyModule.exports);
   const mocks = {
-    '../db': { dbGet: async () => ({ id: SHOP.id, name: 'Fixture' }), dbRun: async () => {} },
+    './shopPolicy': policyModule.exports,
+    '../db': db,
     './sms': { getTwilioConfigForShop: async () => ({ accountSid: SHOP.twilio_account_sid, authToken: ENV_TOKEN }), createTwilioClient: () => client },
     './smsWebhookConfig': require('../services/smsWebhookConfig'),
   };
@@ -649,5 +668,17 @@ test('provisioning rejects mismatched explicit callbacks before provider calls w
       });
       assert.deepEqual(calls, []);
     });
+  }
+});
+
+test('provisioning refuses flagged and missing shop policy before provider calls', async () => {
+  for (const [rows, reason] of [
+    [[{ id: SHOP.id, is_internal_test_shop: true }], 'INTERNAL_TEST_SHOP'],
+    [[], 'SHOP_POLICY_UNAVAILABLE'],
+  ]) {
+    const calls = [];
+    await assert.rejects(loadProvisioning(calls, rows).provisionSmsSenderForShop({ shopId: SHOP.id }),
+      error => error.reason === reason);
+    assert.deepEqual(calls, []);
   }
 });

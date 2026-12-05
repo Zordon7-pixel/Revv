@@ -199,6 +199,8 @@ test('POST /customers attempts opt-in confirmation only for consented creates wi
 
 test('GET /customers returns shop-scoped vehicle and RO counts for customer cards', async () => {
   const queries = [];
+  let policyRows = [{ id: 'shop-1', is_internal_test_shop: false }];
+  const policyQueries = [];
   const mockModule = (relativePath, exports) => {
     const resolved = require.resolve(relativePath);
     require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports };
@@ -208,6 +210,11 @@ test('GET /customers returns shop-scoped vehicle and RO counts for customer card
   mockModule('../db', {
     pool: {},
     dbAll: async (sql, params) => {
+      if (sql.includes('is_internal_test_shop')) {
+        policyQueries.push({ sql, params });
+        assert.deepEqual(params, ['shop-1']);
+        return policyRows;
+      }
       queries.push({ sql, params });
       return [{ id: 'customer-1', name: 'Jane Customer', vehicle_count: 2, ro_count: 4, active_ro_count: 1 }];
     },
@@ -229,7 +236,7 @@ test('GET /customers returns shop-scoped vehicle and RO counts for customer card
     json(payload) { this.body = payload; return this; },
   };
 
-  await new Promise((resolve, reject) => {
+  const run = () => new Promise((resolve, reject) => {
     let index = 0;
     const next = (err) => {
       if (err) return reject(err);
@@ -245,6 +252,7 @@ test('GET /customers returns shop-scoped vehicle and RO counts for customer card
     next();
   });
 
+  await run();
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.customers[0].vehicle_count, 2);
   assert.equal(res.body.customers[0].ro_count, 4);
@@ -254,4 +262,15 @@ test('GET /customers returns shop-scoped vehicle and RO counts for customer card
   assert.match(queries[0].sql, /WHERE c\.shop_id::text = \$1::text/);
   assert.match(queries[0].sql, /v\.shop_id::text = c\.shop_id::text/);
   assert.equal((queries[0].sql.match(/ro\.shop_id::text = c\.shop_id::text/g) || []).length, 2);
+  assert.ok(policyQueries.length > 0);
+  for (const [rows, status, reason] of [
+    [[{ id: 'shop-1', is_internal_test_shop: true }], 409, 'INTERNAL_TEST_SHOP'],
+    [[], 503, 'SHOP_POLICY_UNAVAILABLE'],
+  ]) {
+    policyRows = rows;
+    await run();
+    assert.equal(res.statusCode, status);
+    assert.deepEqual(res.body, { error: reason, excluded: true });
+    assert.equal(queries.length, 1, 'Denied reads never query customer data');
+  }
 });

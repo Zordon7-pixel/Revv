@@ -35,11 +35,15 @@ function harness(route, options = {}) {
     return module.exports;
   }
   const db = {
-    dbGet: async sql => {
+    dbGet: async (sql, params) => {
       authQueries.push(sql);
       if (authStoreFail === true || (authStoreFail && sql.includes(authStoreFail))) throw Error(privateError);
       if (/revoked_tokens/.test(sql)) return revoked ? { id:'revoked' } : null;
-      return revokeAll ? { revoke_all_before: '2099-01-01' } : null;
+      assert.match(sql, /FROM users WHERE id = \$1/);
+      assert.deepEqual(Array.from(params), ['synthetic-user']);
+      return { id: 'synthetic-user', role: 'owner', shop_id: 'forged-shop', customer_id: null,
+        cutoff_us: revokeAll ? '4070908800000000' : null,
+        now_us: String(BigInt(Date.now()) * 1000n) };
     },
     dbAll: async (sql,params) => {
       queries.push({sql,params});
@@ -48,7 +52,7 @@ function harness(route, options = {}) {
       return rows ?? [{user_id:'synthetic-user',is_internal_test_shop:flag}];
     },
   };
-  const auth = load('middleware/auth.js', { jsonwebtoken:jwt,'../db':db });
+  const auth = load('middleware/auth.js', { jsonwebtoken:jwt,crypto:require('node:crypto'),'../db':db });
   const discord = load('utils/discord.js', {
     '../db':db,'../middleware/auth':auth,
     '../services/shopPolicy':{resolveShopPolicy:()=>assert.fail('Prospects must use persisted membership, not client shop IDs')},
@@ -125,7 +129,7 @@ for (const route of ['leads','waitlist']) test(`${route}: Express finishes publi
   assert.equal(admitted.status,200);assert.equal(admitted.body.id,'synthetic-user');
   pending.resolve({ok:true});await flush();assert.equal(h.sends.length,1);assert.equal(h.timers.size,0);
 });
-const token = extra => jwt.sign({id:'synthetic-user',shop_id:'forged-shop',is_internal_test_shop:false,...extra},secret,{expiresIn:'1h'});
+const token = extra => jwt.sign({id:'synthetic-user',shop_id:'forged-shop',role:'owner',jti:'synthetic-session',is_internal_test_shop:false,...extra},secret,{expiresIn:'1h'});
 const invalidCredentials = [
   ['absent', undefined, {}],
   ['invalid signature', `Bearer ${jwt.sign({id:'synthetic-user'},'wrong-synthetic-key')}`, {}],
@@ -187,15 +191,16 @@ for(const route of ['leads','waitlist']) {
     ['duplicate',{rows:[{user_id:'synthetic-user',is_internal_test_shop:false},{user_id:'synthetic-user',is_internal_test_shop:false}]}],['unavailable',{fail:true}],
     ['verification store unavailable',{authStoreFail:true}],
     ['token revocation store unavailable',{authStoreFail:'revoked_tokens',claims:{jti:'synthetic-jti'}}],
-    ['user revocation store unavailable after token check',{authStoreFail:'FROM users',claims:{jti:'synthetic-jti'}}] ]) {
+    ['account verification store unavailable before token check',{authStoreFail:'FROM users',claims:{jti:'synthetic-jti'}}] ]) {
     test(`${route}: ${name} stored identity preserves success without unsafe transport`,async()=>{
       const h=harness(route,options);success(route,await h.invoke({token:token(options.claims)}));await flush();
       assert.equal(h.sends.length,0);
       sanitized(h,options.authStoreFail ? '[Discord] PROSPECT_IDENTITY_UNAVAILABLE' : '[Discord] PROSPECT_POLICY_UNAVAILABLE');
       assert.equal(h.queries.length,options.authStoreFail ? 0 : 1);
       if(options.claims) {
-        assert.match(h.authQueries[0],/revoked_tokens/);
-        assert.equal(h.authQueries.length,options.authStoreFail==='FROM users' ? 2 : 1);
+        assert.match(h.authQueries[0],/FROM users/);
+        assert.equal(h.authQueries.length,options.authStoreFail==='FROM users' ? 1 : 2);
+        if (options.authStoreFail === 'revoked_tokens') assert.match(h.authQueries[1], /revoked_tokens/);
       }
       if(route==='waitlist') {assert.equal(h.saved.size,1);assert.equal(h.writes.filter(w=>/INSERT/.test(w.sql)).length,1);}
     });

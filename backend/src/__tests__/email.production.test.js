@@ -2,7 +2,21 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 
 function mockSMTP(t) {
-  const calls = { transports: [], messages: [], logs: [] };
+  const calls = { transports: [], messages: [], logs: [], policy: [] };
+  const dbPath = require.resolve('../db');
+  const previousDb = require.cache[dbPath];
+  require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: {
+    dbAll: async (sql, params) => {
+      assert.match(sql, /SELECT id::text AS id, is_internal_test_shop FROM shops/);
+      calls.policy.push(params);
+      return params[0] === 'ordinary-shop' ? [{ id: params[0], is_internal_test_shop: false }]
+        : params[0] === 'flagged-shop' ? [{ id: params[0], is_internal_test_shop: true }] : [];
+    },
+  } };
+  t.after(() => {
+    if (previousDb) require.cache[dbPath] = previousDb; else delete require.cache[dbPath];
+    clearEmailCache();
+  });
   for (const key of Object.keys(console)) {
     if (typeof console[key] === 'function' && key !== 'Console') {
       t.mock.method(console, key, (...args) => calls.logs.push([key, ...args]));
@@ -63,7 +77,8 @@ test('production email without provider fails instead of simulating success', as
       const result = await sendEmail(
         'customer@example.com',
         'Reset your password',
-        '<p>Secret reset token ABC123</p>'
+        '<p>Secret reset token ABC123</p>',
+        'ordinary-shop'
       );
 
       assert.deepEqual(result, { ok: false, provider: 'none', error: 'no_provider_configured' });
@@ -97,7 +112,8 @@ test('non-production email simulation logs no recipient or body preview', async 
       const result = await sendEmail(
         'customer@example.com',
         'Status update',
-        '<p>Vehicle VIN and private body text</p>'
+        '<p>Vehicle VIN and private body text</p>',
+        'ordinary-shop'
       );
 
       assert.deepEqual(result, { ok: true, simulated: true });
@@ -121,7 +137,7 @@ test('configured SMTP preserves success, transport options and message payload w
   }, async () => {
     clearEmailCache();
     const { sendEmail } = require('../services/email');
-    const args = ['customer@example.test', 'Private subject', '<p>Private body</p>'];
+    const args = ['customer@example.test', 'Private subject', '<p>Private body</p>', 'ordinary-shop'];
     assert.deepEqual(await sendEmail(...args), { ok: true });
     assert.deepEqual(calls.transports, [{
       host: 'smtp.example.test', port: 465, secure: true,
@@ -141,5 +157,26 @@ test('configured SMTP preserves success, transport options and message payload w
     assert.equal(calls.messages.length, 2);
     assert.deepEqual(calls.messages[1], { ...calls.messages[0], from: 'synthetic-user' });
     assert.deepEqual(calls.logs, []);
+  });
+});
+
+test('email flagged and missing shop policy blocks configured SMTP', async t => {
+  const calls = mockSMTP(t);
+  await withEnv({ NODE_ENV: 'production', EMAIL_HOST: 'smtp.example.test',
+    EMAIL_USER: 'synthetic-user', EMAIL_PASS: 'synthetic-password' }, async () => {
+    clearEmailCache();
+    const { sendEmail } = require('../services/email');
+    for (const [shopId, reason] of [['flagged-shop', 'INTERNAL_TEST_SHOP'],
+      ['missing-shop', 'SHOP_POLICY_UNAVAILABLE'], [undefined, 'SHOP_POLICY_UNAVAILABLE']]) {
+      assert.deepEqual(await sendEmail('recipient@example.test', 'Synthetic', 'Synthetic body', shopId),
+        { ok: false, suppressed: true, provider_attempted: false, reason });
+    }
+    assert.deepEqual(calls.transports, []);
+    assert.deepEqual(calls.messages, []);
+    assert.deepEqual(calls.logs, [
+      ['warn', '[EMAIL] Suppressed:', 'INTERNAL_TEST_SHOP'],
+      ['warn', '[EMAIL] Suppressed:', 'SHOP_POLICY_UNAVAILABLE'],
+      ['warn', '[EMAIL] Suppressed:', 'SHOP_POLICY_UNAVAILABLE'],
+    ]);
   });
 });
